@@ -152,29 +152,6 @@ bishfpm_t *bishfpm_create_with_options(const bishfpm_config_t *,
  * failure. Existing constructors use conservative memory mode.
  * bishfpm_create(NULL) uses defaults. */
 bishfpm_t *bishfpm_create(const bishfpm_config_t *cfg);
-/* optional partition-lift filter for text triples and quadruples. 0 disables
- * it; positive finite thresholds suppress only when certified bounds prove some
- * two-part split has lift below threshold (up to a small rounding guard).
- * call before the first accepted event; returns 1 on success or 0 on error. */
-int bishfpm_set_min_partition_lift(bishfpm_t *, double threshold);
-
-/* optional conservative subset suppression for text engines. when enabled (1),
- * active subset cooldowns suppress only when a certified candidate upper bound
- * (including omitted history) is below subsumption_ratio * subset lower bound.
- * call before the first accepted event; returns 1 on success or 0 on error. */
-int bishfpm_set_conservative_subsumption(bishfpm_t *, int enabled);
-
-typedef struct {
-  uint64_t candidates_checked;
-  uint64_t candidates_suppressed;
-  uint64_t candidates_unknown;
-} bishfpm_partition_lift_stats_t;
-/* cumulative partition-lift filter decisions; unknown counts pass-throughs with
- * unavailable evidence. NULL args are ignored; snapshots do not reset counters.
- */
-void bishfpm_get_partition_lift_stats(const bishfpm_t *,
-                                      bishfpm_partition_lift_stats_t *);
-
 /* Opt-in numeric pair backends; cfg must have min/max itemset order 2.
  * IDs persist for a group's lifetime: marginal keys are retained across prune.
  * capacity bounds pair identities independently of topk_k (notification state).
