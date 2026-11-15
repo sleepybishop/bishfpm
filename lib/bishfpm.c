@@ -769,7 +769,9 @@ static bool is_pattern_subset(const char *sub_pattern,
 /* check if candidate is subsumed by an active subset trigger */
 static inline double store_query_lower(const bishfpm_group_t *g,
                                        const char *key, uint64_t now) {
-  return g->store.config->ops->query_text(&g->store, key, now).count.lower;
+  store_result_t r = g->store.config->ops->query_text(&g->store, key, now);
+  /* sketch estimates survive eviction; only resident subsets suppress */
+  return r.count.present ? r.count.lower : 0;
 }
 static bool is_candidate_subsumed(bishfpm_group_t *grp,
                                   const char *const *subset_items,

@@ -241,6 +241,54 @@ static void large_weight_collisions(int dynamic) {
     }
   }
 }
+typedef struct {
+  bishfpm_t *engine;
+  unsigned subset_alerts, candidate_alerts;
+} subsumption_alerts_t;
+static void nonresident_subset_alert(const char *group,
+                                     const bishfpm_trigger_t *t, void *ctx) {
+  subsumption_alerts_t *alerts = ctx;
+  if (!strcmp(t->pattern, "a\037b"))
+    alerts->subset_alerts++;
+  if (!strcmp(t->pattern, "a\037b\037d")) {
+    assert(t->timestamp == 4);
+    close_to(t->pattern_rate, 2);
+    bishfpm_count_bounds_t subset;
+    assert(bishfpm_pattern_bounds(alerts->engine, group, "a\037b", t->timestamp,
+                                  &subset));
+    assert(!subset.resident);
+    /* positive sketch estimate must not suppress resident candidate */
+    assert(.95 * bishfpm_pattern_rate(alerts->engine, group, "a\037b",
+                                      t->timestamp) >
+           t->pattern_rate);
+    alerts->candidate_alerts++;
+  }
+}
+static void nonresident_subset(int dynamic) {
+  bishfpm_config_t c = mining();
+  c.ewma_half_life_ms = 10000;
+  c.hash_seed = 0;
+  c.min_pattern_rate = 0;
+  c.subsumption_ratio = .95;
+  c.trigger_cooldown_ms = 20;
+  bishfpm_heavykeeper_options_t s = {10, 1, 12, .99};
+  bishfpm_t *e = create_with_options(d, &c, &s, sizeof(s), dynamic);
+  assert(e);
+  subsumption_alerts_t alerts = {e, 0, 0};
+  const char *first[] = {"a", "b", "c", "e", "f"};
+  const char *second[] = {"b", "c", "d", "e", "f"};
+  const char *third[] = {"a", "b", "c", "d", "e", "f"};
+  assert(bishfpm_add_event_weighted(e, "g", 0, first, 5, 1,
+                                    nonresident_subset_alert, &alerts) == 10);
+  assert(alerts.subset_alerts == 1);
+  assert(bishfpm_add_event_weighted(e, "g", 3, second, 5, 3,
+                                    nonresident_subset_alert, &alerts) == 5);
+  /* subset cooldown stays active after store eviction */
+  assert(bishfpm_add_event_weighted(e, "g", 4, third, 6, 2,
+                                    nonresident_subset_alert, &alerts) == 3);
+  assert(alerts.subset_alerts == 1 && alerts.candidate_alerts == 1);
+  bishfpm_free(e);
+}
 int main(void) {
   bishfpm_heavykeeper_options_t s = {16, 4, 17, .95};
   check_heuristic_capabilities(d, BISHFPM_STORE_HEURISTIC_ESTIMATES, &s,
@@ -251,6 +299,7 @@ int main(void) {
     check_heuristic_engines(d, &s, sizeof(s), dynamic, 4, 17);
     small_matching_updates(dynamic);
     large_weight_collisions(dynamic);
+    nonresident_subset(dynamic);
     check_heuristic_failures(d, &s, sizeof(s), dynamic, 10);
   }
   puts("test_heavykeeper passed.");
