@@ -42,11 +42,10 @@ int main(int argc, char **argv) {
   }
 
   int sensitive = argc == 3;
-  char header[128];
-  if (fgets(header, sizeof(header), fp) &&
-      strcmp(header, "# bishfpm-profile: sensitive\n") == 0)
+  char line[4096];
+  int record_status = read_record(fp, line, sizeof(line));
+  if (record_status > 0 && strcmp(line, "# bishfpm-profile: sensitive") == 0)
     sensitive = 1;
-  rewind(fp);
 
   printf("bishfpm TSV Stream Ingestion\n");
   printf("Loading data file: %s\n", tsv_path);
@@ -82,7 +81,6 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  char line[4096];
   size_t line_count = 0, rejected = 0;
   double first_burst_sec = -1.0;
   double last_burst_sec = -1.0;
@@ -92,8 +90,8 @@ int main(int argc, char **argv) {
 
   clock_t start_clk = clock();
 
-  int record_status;
-  while ((record_status = read_record(fp, line, sizeof(line))) != 0) {
+  for (; record_status != 0;
+       record_status = read_record(fp, line, sizeof(line))) {
     if (record_status < 0) {
       rejected++;
       continue;

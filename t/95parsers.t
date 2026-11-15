@@ -4,12 +4,14 @@ use Test::More;
 use File::Temp qw(tempfile);
 use t::Util;
 sub run_input {
-    my ($program,$input)=@_;
+    my ($program,$input,$piped)=@_;
     my ($fh,$path)=tempfile('/tmp/bishfpm-parser-XXXXXX',UNLINK=>1);
     binmode $fh;
     print {$fh} $input;
     close $fh;
-    my ($err,$out,$status)=run_prog("./examples/$program $path");
+    my $command = $piped ? "cat $path | ./examples/$program /dev/stdin"
+                         : "./examples/$program $path";
+    my ($err,$out,$status)=run_prog($command);
     return ($status,$err,$out);
 }
 for my $record ("1\tg\tx\ty", "1\tg\tx\ty\r\n") {
@@ -17,6 +19,32 @@ for my $record ("1\tg\tx\ty", "1\tg\tx\ty\r\n") {
     is $status,0,'TSV final/CRLF accepted'; is $err,'','no rejection';
     like $out,qr/Events processed: 1/,'one committed event';
 }
+
+# Profile detection must retain the first record when the input cannot seek.
+for my $input ("1\tg\tx\ty\n", "1\tg\tx\ty\n2\tg\tx\ty\n") {
+    my $events = $input =~ tr/\n/\n/;
+    my ($status,$err,$out)=run_input('stream_tsv',$input,1);
+    is $status,0,'piped TSV succeeds';
+    is $err,'','piped TSV has no diagnostics';
+    like $out,qr/Events processed: $events\b/,'pipe retains its first event';
+    like $out,qr/Threshold profile: standard\b/,'ordinary first event keeps standard profile';
+}
+for my $newline ("\n", "\r\n") {
+    my ($status,$err,$out)=run_input('stream_tsv',
+        "# bishfpm-profile: sensitive${newline}1\tg\tx\ty${newline}",1);
+    is $status,0,'piped profile header succeeds';
+    is $err,'','piped profile header has no diagnostics';
+    like $out,qr/Threshold profile: sensitive\b/,'pipe selects the requested profile';
+    like $out,qr/Events processed: 1\b/,'profile header is skipped once';
+}
+for my $record ("1\tg\tx\0y\n", ('x'x4100)."\n") {
+    my ($status,$err,$out)=run_input('stream_tsv',$record."2\tg\tok\n",1);
+    isnt $status,0,'malformed first piped record makes exit fail';
+    like $err,qr/Rejected records: 1; I\/O error: 0/,
+        'malformed first piped record is rejected once';
+    like $out,qr/Events processed: 1\b/,'pipe resumes after malformed first record';
+}
+
 for my $record ("nan\tg\tx\n","1junk\tg\tx\n","-1\tg\tx\n","1\t\tx\n",
                 "1\tg\t\n","1\tg\tx\x1fy\n","1\tg\t".('x'x256)."\n",
                 "1\tg\tx\0y\n",'x'x5000,"1\tg\t".join("\t",(1..33))."\n") {
