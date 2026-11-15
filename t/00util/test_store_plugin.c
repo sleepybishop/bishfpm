@@ -135,6 +135,32 @@ static void capacity_and_empty(unsigned rep, int dynamic) {
          snap.diagnostic[2] == 1 && snap.diagnostic[3] == 1);
   bishfpm_free(e);
 }
+static void underflow_decay(unsigned rep, int dynamic) {
+  bishfpm_config_t c = config();
+  c.ewma_half_life_ms = 1;
+  c.min_lift = 0;
+  bishfpm_t *e = create(&c, rep, dynamic, 1);
+  assert(e);
+  assert(bishfpm_add_event_weighted(e, "g", 0, ab, 2, UINT32_MAX, NULL, NULL) >=
+         0);
+  /* 2^-1080 underflows in double, but the scaled count survives; exact
+   * comparisons catch any false certified zero */
+  double expected = ldexp((double)UINT32_MAX, -1080);
+  assert(expected > 0 && expected < DBL_MIN);
+  bishfpm_count_bounds_t b;
+  assert(bishfpm_pattern_bounds(e, "g", patterns[0], 1080, &b));
+  assert(b.known && b.resident && b.lower == expected && b.upper == expected);
+  assert(bishfpm_pattern_rate(e, "g", patterns[0], 1080) == expected);
+  /* advance group clock first so late update adds to preserved subnormal */
+  assert(bishfpm_add_event(e, "g", 1080, ab, 1, NULL, NULL) == 0);
+  assert(bishfpm_add_event_weighted(e, "g", 0, ab, 2, UINT32_MAX, NULL, NULL) >=
+         0);
+  assert(bishfpm_pattern_bounds(e, "g", patterns[0], 1080, &b));
+  assert(b.known && b.resident && b.lower == 2 * expected &&
+         b.upper == 2 * expected);
+  assert(bishfpm_pattern_rate(e, "g", patterns[0], 1080) == 2 * expected);
+  bishfpm_free(e);
+}
 static int unbounded_plan(const bishfpm_config_t *c, const void *raw, size_t n,
                           bishfpm_store_plan_t *out) {
   if (!exact_text_store.plan(c, raw, n, out))
@@ -502,6 +528,7 @@ int main(void) {
     for (int dynamic = 0; dynamic < 2; dynamic++) {
       failures(rep, dynamic);
       capacity_and_empty(rep, dynamic);
+      underflow_decay(rep, dynamic);
       oracle_test(rep, dynamic);
     }
   puts("test_store_plugin passed.");

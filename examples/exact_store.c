@@ -1,7 +1,7 @@
 #include "exact_store.h"
+#include "bishfpm_rate.h"
 #include <assert.h>
 #include <float.h>
-#include <math.h>
 #include <stdbool.h>
 #include <string.h>
 
@@ -180,8 +180,8 @@ static void finish(void *raw, void *token) {
   s->finished++;
 }
 static double value(const state_t *s, const entry_t *e, uint64_t now) {
-  return e->count *
-         exp2(-(double)(now > e->time ? now - e->time : 0) / s->config->half);
+  return bishfpm_rate_decay(e->count, now > e->time ? now - e->time : 0,
+                            s->config->half);
 }
 static bishfpm_store_count_t query(const state_t *s, const char *text,
                                    size_t length, uint64_t pair, uint64_t now) {
