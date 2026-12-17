@@ -20,7 +20,8 @@ bool store_extension_validate(const bishfpm_store_descriptor_t *d,
         (BISHFPM_STORE_RESIDENT_BOUNDS | BISHFPM_STORE_HEURISTIC_ESTIMATES)) ||
       (d->capabilities &
        ~(BISHFPM_STORE_RESIDENT_BOUNDS | BISHFPM_STORE_ABSENT_BOUNDS |
-         BISHFPM_STORE_HEURISTIC_ESTIMATES | BISHFPM_STORE_ALERT_EVIDENCE)) ||
+         BISHFPM_STORE_HEURISTIC_ESTIMATES | BISHFPM_STORE_ALERT_EVIDENCE |
+         BISHFPM_STORE_GENITOR_INHERITANCE)) ||
       !d->plan || !d->clone_config || !d->destroy_config || !d->create ||
       !d->destroy || !d->prepare_event || !d->cancel_event ||
       !d->commit_prepared || !d->finish_event || !d->update_text ||
@@ -32,6 +33,10 @@ bool store_extension_validate(const bishfpm_store_descriptor_t *d,
     return false;
   if ((d->capabilities & BISHFPM_STORE_ALERT_EVIDENCE) &&
       !(d->capabilities & BISHFPM_STORE_HEURISTIC_ESTIMATES))
+    return false;
+  if ((d->capabilities & BISHFPM_STORE_GENITOR_INHERITANCE) &&
+      !(d->capabilities &
+        (BISHFPM_STORE_RESIDENT_BOUNDS | BISHFPM_STORE_ALERT_EVIDENCE)))
     return false;
   if (o->abi_version != BISHFPM_STORE_ABI_V2 || o->struct_size < sizeof(*o) ||
       o->reserved[0] || o->reserved[1] ||

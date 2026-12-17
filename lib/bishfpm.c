@@ -892,18 +892,33 @@ static bool is_pattern_subset(const char *sub_pattern,
 }
 
 /* check if candidate is subsumed by an active subset trigger */
-static inline double store_query_lower(const bishfpm_group_t *g,
-                                       const char *key, uint64_t now) {
+static inline double store_query_effective_lower(const bishfpm_group_t *g,
+                                                 const wide_candidate_t *cands,
+                                                 size_t cand_count,
+                                                 const char *key, size_t len,
+                                                 uint64_t hash, uint64_t now,
+                                                 double half_life) {
+  for (size_t i = 0; i < cand_count; i++) {
+    if (cands[i].hash == hash && cands[i].pattern_len == len &&
+        memcmp(cands[i].pattern, key, len) == 0) {
+      return cands[i].update.present
+                 ? cands[i].update.lower + cands[i].inherited_lower
+                 : 0.0;
+    }
+  }
   store_result_t r = g->store.config->ops->query_text(&g->store, key, now);
   /* sketch estimates survive eviction; only resident subsets suppress */
-  return r.count.present ? r.count.lower : 0;
+  if (!r.count.present)
+    return 0.0;
+  return intersect_lookup_effective(g->intersect, key, len, hash, r.count.lower,
+                                    now, half_life);
 }
-static bool is_candidate_subsumed(bishfpm_group_t *grp,
-                                  const char *const *subset_items,
-                                  size_t subset_len, double candidate_rate,
-                                  uint64_t now_ms, uint64_t cooldown_ms,
-                                  double subsumption_ratio, size_t min_order,
-                                  uint64_t hash_seed) {
+static bool
+is_candidate_subsumed(bishfpm_group_t *grp, const wide_candidate_t *cands,
+                      size_t cand_count, const char *const *subset_items,
+                      size_t subset_len, double candidate_rate, uint64_t now_ms,
+                      uint64_t cooldown_ms, double subsumption_ratio,
+                      size_t min_order, uint64_t hash_seed, double half_life) {
   if (subsumption_ratio <= 0.0 || !cooldown_ms || !grp->cooldowns ||
       !grp->cooldown_count || subset_len <= min_order) {
     return false;
@@ -933,7 +948,8 @@ static bool is_candidate_subsumed(bishfpm_group_t *grp,
       if (!entry || (now_ms >= entry->last_trigger_ms &&
                      now_ms - entry->last_trigger_ms >= cooldown_ms))
         continue;
-      double parent_rate = store_query_lower(grp, sub, now_ms);
+      double parent_rate = store_query_effective_lower(
+          grp, cands, cand_count, sub, length, hash, now_ms, half_life);
       if (parent_rate > 0.0 && candidate_rate < subsumption_ratio * parent_rate)
         return true;
     }
@@ -948,7 +964,9 @@ static bool is_candidate_subsumed(bishfpm_group_t *grp,
     if (slot->item_count < subset_len && grp->cooldown_str) {
       const char *pat = grp->cooldown_str + slot->str_off;
       if (is_pattern_subset(pat, subset_items, subset_len)) {
-        double parent_rate = store_query_lower(grp, pat, now_ms);
+        double parent_rate = store_query_effective_lower(
+            grp, cands, cand_count, pat, slot->str_len, slot->hash, now_ms,
+            half_life);
         if (parent_rate > 0.0 &&
             candidate_rate < subsumption_ratio * parent_rate) {
           return true; /* subsumed by active parent pattern */
@@ -1034,7 +1052,7 @@ static void notify_candidate(bishfpm_eval_ctx_t *ctx,
                              const char *const *subset_items, size_t subset_len,
                              topk_result_t update, const char *pattern,
                              size_t pattern_len, uint64_t hash,
-                             const double *marginals) {
+                             const double *marginals, size_t cand_count) {
   double p_rate = update.lower;
   double frac = ctx->group_rate > 0.0 ? (p_rate / ctx->group_rate) : 0.0;
 
@@ -1049,11 +1067,13 @@ static void notify_candidate(bishfpm_eval_ctx_t *ctx,
   }
 
   /* check subsumption by active subset alerts */
-  if (is_candidate_subsumed(
-          ctx->grp, subset_items, subset_len, p_rate, ctx->timestamp_ms,
-          ctx->engine->cfg.trigger_cooldown_ms,
-          ctx->engine->cfg.subsumption_ratio,
-          ctx->engine->cfg.min_itemset_order, ctx->engine->cfg.hash_seed)) {
+  if (is_candidate_subsumed(ctx->grp, ctx->event->candidates, cand_count,
+                            subset_items, subset_len, p_rate, ctx->timestamp_ms,
+                            ctx->engine->cfg.trigger_cooldown_ms,
+                            ctx->engine->cfg.subsumption_ratio,
+                            ctx->engine->cfg.min_itemset_order,
+                            ctx->engine->cfg.hash_seed,
+                            ctx->engine->cfg.ewma_half_life_ms)) {
     ctx->engine->stats.triggers_suppressed++;
     return; /* subsumed by active parent pattern */
   }
@@ -1110,6 +1130,13 @@ static bool indices_strict_superset(const uint16_t *sup, uint16_t sup_len,
   return j == sub_len;
 }
 
+static bool store_supports_genitor(const bishfpm_t *engine) {
+  const store_extension_t *x = engine->store_config.extension;
+  if (!x)
+    return true;
+  return (x->descriptor.capabilities & BISHFPM_STORE_GENITOR_INHERITANCE) != 0;
+}
+
 static topk_result_t update_text_candidate(bishfpm_eval_ctx_t *ctx,
                                            const char *pattern, size_t length,
                                            uint64_t hash) {
@@ -1142,7 +1169,8 @@ static topk_result_t update_text_candidate(bishfpm_eval_ctx_t *ctx,
  * E ∩ R into workspace->candidates[0..total-1] without mutating store or idx */
 static size_t collect_wide_candidates(bishfpm_t *engine, bishfpm_group_t *grp,
                                       prepared_event_t *event, size_t elevated,
-                                      uint64_t now, uint32_t *stale_out,
+                                      uint64_t now, double effective_weight,
+                                      double group_rate, uint32_t *stale_out,
                                       size_t *stale_count) {
   if (stale_count)
     *stale_count = 0;
@@ -1167,15 +1195,66 @@ static size_t collect_wide_candidates(bishfpm_t *engine, bishfpm_group_t *grp,
   root->pattern_len = (uint16_t)plen;
   root->item_count = e_count;
   root->hash = bishfpm_murmur3_64(root->pattern, plen, engine->cfg.hash_seed);
+  root->genitor_lower = 0.0;
+  root->inherited_lower = 0.0;
+  root->live_genitor = 0.0;
+  root->genitor_hash = 0;
+  root->genitor_slot = 0;
+  root->genitor_covered = false;
 
   /* collect unique proper intersections E ∩ R before upserting E */
   size_t extra = 0;
   if (grp->intersect && engine->cfg.max_intersections_per_event) {
+    bool collect_genitor = store_supports_genitor(engine);
+    bool collect_root_genitor = false;
+    if (collect_genitor && intersect_max_item_count(grp->intersect) > e_count) {
+      store_result_t rq =
+          grp->store.config->ops->query_text(&grp->store, root->pattern, now);
+      if (!rq.count.present) {
+        collect_root_genitor = true;
+      } else if (engine->cfg.closure_ratio > 0.0) {
+        bool on_cooldown = false;
+        if (engine->cfg.trigger_cooldown_ms > 0) {
+          const bishfpm_cooldown_entry_t *cd =
+              find_cooldown(grp, root->hash, root->pattern);
+          if (cd &&
+              (now < cd->last_trigger_ms ||
+               now - cd->last_trigger_ms < engine->cfg.trigger_cooldown_ms))
+            on_cooldown = true;
+        }
+        if (!on_cooldown) {
+          intersect_genitor_state_t gs;
+          intersect_lookup_genitor(grp->intersect, root->pattern,
+                                   root->pattern_len, root->hash, now,
+                                   engine->cfg.ewma_half_life_ms, &gs);
+          if (gs.genitor_covered) {
+            /* skip parent scan when resident root cannot reach promotion on
+             * this event; bound by upper when a certified plugin may tighten
+             * lower */
+            double max_eff =
+                rq.count.lower + effective_weight + gs.inherited_lower;
+            if (engine->store_config.extension && rq.known &&
+                isfinite(rq.count.upper)) {
+              double tight_eff = rq.count.upper + effective_weight;
+              if (tight_eff > max_eff)
+                max_eff = tight_eff;
+            }
+            double bound = max_eff + 1e-12 * (1.0 + max_eff);
+            double frac = group_rate > 0.0 ? bound / group_rate : 0.0;
+            if (bound >= engine->cfg.min_pattern_rate &&
+                frac >= engine->cfg.promotion_fraction) {
+              collect_root_genitor = true;
+            }
+          }
+        }
+      }
+    }
     extra = intersect_collect(
         grp->intersect, &grp->store, event->keys, event->lengths, event->hashes,
         e_count, engine->cfg.min_itemset_order,
-        engine->cfg.max_intersections_per_event, now,
-        engine->cfg.ewma_half_life_ms, cands, stale_out, stale_count);
+        engine->cfg.max_intersections_per_event, collect_genitor,
+        collect_root_genitor, now, engine->cfg.ewma_half_life_ms, cands,
+        stale_out, stale_count);
   }
   return 1U + extra;
 }
@@ -1186,54 +1265,89 @@ static void evaluate_wide_candidates(bishfpm_eval_ctx_t *ctx, size_t total) {
   bishfpm_t *engine = ctx->engine;
   prepared_event_t *event = &engine->workspace;
   wide_candidate_t *cands = event->candidates;
+  bool genitor_ok = store_supports_genitor(engine);
+  double half_life = engine->cfg.ewma_half_life_ms;
 
-  /* pass 1: update store and refresh shadow intersection index */
-  uint64_t slot_hashes[BISHFPM_MAX_ITEMSET_ORDER];
-  uint16_t slot_offsets[BISHFPM_MAX_ITEMSET_ORDER];
-  uint16_t slot_lengths[BISHFPM_MAX_ITEMSET_ORDER];
+  /* pass 1: update store with pure evaluated-candidate weights only */
   for (size_t ci = 0; ci < total; ci++) {
     wide_candidate_t *c = &cands[ci];
     c->update = update_text_candidate(ctx, c->pattern, c->pattern_len, c->hash);
-    if (ctx->grp->intersect && c->update.present) {
-      uint16_t off = 0;
-      for (uint16_t k = 0; k < c->item_count; k++) {
-        uint16_t ei = c->item_indices[k];
-        if (k)
-          off++;
-        slot_hashes[k] = event->hashes[ei];
-        slot_offsets[k] = off;
-        slot_lengths[k] = (uint16_t)event->lengths[ei];
-        off = (uint16_t)(off + slot_lengths[k]);
-      }
-      intersect_upsert(ctx->grp->intersect, &ctx->grp->store, c->pattern,
-                       c->pattern_len, c->hash, slot_hashes, slot_offsets,
-                       slot_lengths, c->item_count, c->update.lower,
-                       ctx->timestamp_ms, engine->cfg.ewma_half_life_ms);
-    }
+    c->inherited_lower = 0.0;
+    c->live_genitor = 0.0;
+    c->genitor_covered = false;
   }
 
-  /* pass 2: closure suppression and notification (largest to smallest) */
-  const char *sub_items[BISHFPM_MAX_ITEMSET_ORDER];
-  double marginals[BISHFPM_MAX_ITEMSET_ORDER];
-  double closure = engine->cfg.closure_ratio;
+  /* resolve live bounds, inherited support, and live parent support while
+   * grp->intersect still holds the exact parent slots from intersect_collect */
+  bool evicted[257];
   for (size_t ci = 0; ci < total; ci++) {
     wide_candidate_t *c = &cands[ci];
-    bool evicted = false;
+    evicted[ci] = false;
     if (total > 1 && c->update.present) {
       store_result_t live = ctx->grp->store.config->ops->query_text(
           &ctx->grp->store, c->pattern, ctx->timestamp_ms);
       if (!live.count.present) {
         c->update.present = false;
-        evicted = true;
+        evicted[ci] = true;
       } else {
         c->update.lower = live.count.lower;
         c->update.error = live.count.error;
         c->update.upper = isinf(live.count.error) ? INFINITY : live.count.upper;
       }
     }
-    if (!candidate_promoted(ctx, c->item_count, c->update) || evicted)
+    if (!c->update.present || !ctx->grp->intersect || !genitor_ok)
       continue;
-    if (closure > 0.0 && c->update.lower > 0.0) {
+    if (ctx->weight > 0.0 && c->update.accepted && !c->update.was_present) {
+      /* cap inherited mass against retained prior history so plugins that
+       * preserve lower bounds across eviction never double-count; preserve
+       * genitor_covered even when the store already covers the parent */
+      if (c->genitor_lower > 0.0) {
+        c->genitor_covered = true;
+        double extra = c->genitor_lower + ctx->weight - c->update.lower;
+        c->inherited_lower = extra > 0.0 ? extra : 0.0;
+      }
+    } else {
+      intersect_genitor_state_t gs;
+      intersect_lookup_genitor(ctx->grp->intersect, c->pattern, c->pattern_len,
+                               c->hash, ctx->timestamp_ms, half_life, &gs);
+      c->inherited_lower = gs.inherited_lower;
+      c->genitor_covered = gs.genitor_covered;
+      /* reconcile inherited support if a certified plugin tightened its lower
+       * bound beyond the decayed previous lower plus current event weight */
+      if (gs.found && c->inherited_lower > 0.0) {
+        double expected = gs.store_lower + ctx->weight;
+        double tighten = c->update.lower - expected;
+        if (tighten > 0.0) {
+          c->inherited_lower -= tighten;
+          if (c->inherited_lower < 0.0)
+            c->inherited_lower = 0.0;
+        }
+      }
+    }
+    if (c->genitor_covered && c->genitor_lower > 0.0) {
+      c->live_genitor = intersect_slot_live_effective(
+          ctx->grp->intersect, &ctx->grp->store, c->genitor_slot,
+          c->genitor_hash, ctx->timestamp_ms, half_life);
+    }
+  }
+
+  /* pass 2: closure suppression and notification (largest to smallest);
+   * grp->intersect stays intact until after pass 2 so active subsets not in
+   * cands[] retain their inherited support during subsumption */
+  const char *sub_items[BISHFPM_MAX_ITEMSET_ORDER];
+  double marginals[BISHFPM_MAX_ITEMSET_ORDER];
+  double closure = engine->cfg.closure_ratio;
+  for (size_t ci = 0; ci < total; ci++) {
+    wide_candidate_t *c = &cands[ci];
+    topk_result_t eval_update = c->update;
+    if (c->update.present && c->inherited_lower > 0.0) {
+      eval_update.lower = c->update.lower + c->inherited_lower;
+      eval_update.upper = INFINITY;
+      eval_update.error = INFINITY;
+    }
+    if (!candidate_promoted(ctx, c->item_count, eval_update) || evicted[ci])
+      continue;
+    if (closure > 0.0 && eval_update.lower > 0.0) {
       bool closed_out = false;
       for (size_t si = 0; si < total; si++) {
         if (si == ci)
@@ -1244,12 +1358,22 @@ static void evaluate_wide_candidates(bishfpm_eval_ctx_t *ctx, size_t total) {
         if (!indices_strict_superset(sup->item_indices, sup->item_count,
                                      c->item_indices, c->item_count))
           continue;
-        double sup_lower =
-            store_query_lower(ctx->grp, sup->pattern, ctx->timestamp_ms);
-        if (sup_lower > 0.0 && sup_lower >= closure * c->update.lower) {
+        double sup_lower = sup->update.lower + sup->inherited_lower;
+        if (sup_lower > 0.0 && sup_lower >= closure * eval_update.lower) {
           closed_out = true;
           break;
         }
+      }
+      /* honor closure against a live strict resident genitor only when both
+       * sides carry comparable support and the genitor meets support */
+      if (!closed_out && c->genitor_covered && c->live_genitor > 0.0 &&
+          c->live_genitor <= eval_update.lower &&
+          c->live_genitor >= closure * eval_update.lower &&
+          c->live_genitor >= engine->cfg.min_pattern_rate) {
+        double gfrac =
+            ctx->group_rate > 0.0 ? c->live_genitor / ctx->group_rate : 0.0;
+        if (gfrac >= engine->cfg.promotion_fraction)
+          closed_out = true;
       }
       if (closed_out) {
         engine->stats.triggers_suppressed++;
@@ -1261,8 +1385,36 @@ static void evaluate_wide_candidates(bishfpm_eval_ctx_t *ctx, size_t total) {
       sub_items[k] = event->items[ei].key;
       marginals[k] = event->items[ei].marginal;
     }
-    notify_candidate(ctx, sub_items, c->item_count, c->update, c->pattern,
-                     c->pattern_len, c->hash, marginals);
+    notify_candidate(ctx, sub_items, c->item_count, eval_update, c->pattern,
+                     c->pattern_len, c->hash, marginals, total);
+  }
+
+  /* refresh shadow intersection index after pass-2 closure and subsumption */
+  if (ctx->grp->intersect) {
+    uint64_t slot_hashes[BISHFPM_MAX_ITEMSET_ORDER];
+    uint16_t slot_offsets[BISHFPM_MAX_ITEMSET_ORDER];
+    uint16_t slot_lengths[BISHFPM_MAX_ITEMSET_ORDER];
+    for (size_t ci = 0; ci < total; ci++) {
+      wide_candidate_t *c = &cands[ci];
+      if (!c->update.present)
+        continue;
+      uint16_t off = 0;
+      for (uint16_t k = 0; k < c->item_count; k++) {
+        uint16_t ei = c->item_indices[k];
+        if (k)
+          off++;
+        slot_hashes[k] = event->hashes[ei];
+        slot_offsets[k] = off;
+        slot_lengths[k] = (uint16_t)event->lengths[ei];
+        off = (uint16_t)(off + slot_lengths[k]);
+      }
+      double eff_lower = c->update.lower + c->inherited_lower;
+      intersect_upsert(ctx->grp->intersect, &ctx->grp->store, c->pattern,
+                       c->pattern_len, c->hash, slot_hashes, slot_offsets,
+                       slot_lengths, c->item_count, eff_lower, c->update.lower,
+                       c->inherited_lower, c->genitor_covered,
+                       ctx->timestamp_ms, half_life);
+    }
   }
 }
 
@@ -1464,8 +1616,9 @@ int bishfpm_add_event_weighted(bishfpm_t *engine, const char *group_key,
   size_t cand_lens[257];
   uint64_t cand_hashes[257];
   if (!over_order && !over_len && elevated >= engine->cfg.min_itemset_order) {
-    total_candidates = collect_wide_candidates(engine, grp, event, elevated,
-                                               now, stale_slots, &stale_count);
+    total_candidates = collect_wide_candidates(
+        engine, grp, event, elevated, now, effective_weight, group_rate,
+        stale_slots, &stale_count);
     for (size_t ci = 0; ci < total_candidates; ci++) {
       cand_pats[ci] = event->candidates[ci].pattern;
       cand_lens[ci] = event->candidates[ci].pattern_len;

@@ -65,6 +65,9 @@ typedef struct {
   int leaked_noise;
   uint32_t max_order;
   const char *expected;
+  double last_exact_rate;
+  double last_exact_upper;
+  double last_exact_error;
 } capture_t;
 
 static void capture_cb(const char *grp, const bishfpm_trigger_t *t, void *ud) {
@@ -73,8 +76,12 @@ static void capture_cb(const char *grp, const bishfpm_trigger_t *t, void *ud) {
   cap->total++;
   if (t->item_count > cap->max_order)
     cap->max_order = t->item_count;
-  if (cap->expected && strcmp(t->pattern, cap->expected) == 0)
+  if (cap->expected && strcmp(t->pattern, cap->expected) == 0) {
     cap->exact_match++;
+    cap->last_exact_rate = t->pattern_rate;
+    cap->last_exact_upper = t->pattern_upper_bound;
+    cap->last_exact_error = t->pattern_error;
+  }
   if (strstr(t->pattern, "f00=prod") || strstr(t->pattern, "f01=us-east") ||
       strstr(t->pattern, "f02=POST") || strstr(t->pattern, "f03=v2"))
     cap->leaked_steady++;
@@ -440,7 +447,9 @@ static void test_ciclad_intersection_recovery(void) {
   bishfpm_count_bounds_t bounds;
   assert(bishfpm_pattern_bounds(e, "g", expected, 1000, &bounds));
   assert(bounds.known && bounds.resident);
-  /* discovered on event 1 -> exactly 29 updates (1 per event from 1..29) */
+  /* discovered on step 1 -> certified evaluated-candidate count is exact 29.0
+   * across 30 events (inherited support stays separate from certified bounds)
+   */
   assert(fabs(bounds.lower - 29.0) < 1e-6);
   assert(fabs(bounds.upper - 29.0) < 1e-6);
   bishfpm_free(e);
@@ -2361,6 +2370,443 @@ static void test_burst_prune_preserves_baseline(void) {
   }
 }
 
+/* genitor lower-bound inheritance: separated from certified bounds, comparable
+ * closure suppression, parent identity preservation, full parent collection at
+ * max_intersections_per_event, and minimum-order root inheritance */
+static void test_genitor_inheritance(void) {
+  /* 1) rotating noise: 5 events alert right on the 5th event (SS and FSS)
+   * while certified pattern_bounds stays pure evaluated-candidate count (4.0)
+   */
+  for (int use_fss = 0; use_fss < 2; use_fss++) {
+    bishfpm_config_t c;
+    bishfpm_config_default(&c);
+    c.ewma_half_life_ms = 1000000.0;
+    c.surge_mode = BISHFPM_SURGE_NONE;
+    c.item_rate_threshold = 0.0;
+    c.min_pattern_rate = 5.0;
+    c.promotion_fraction = 0.0;
+    c.closure_ratio = 0.90;
+    c.trigger_cooldown_ms = 60000;
+    c.max_groups = 1;
+    bishfpm_options_t o = {use_fss ? BISHFPM_STORE_FSS : BISHFPM_STORE_SS,
+                           use_fss ? 64U : 0U, BISHFPM_MEMORY_CONSERVATIVE};
+    bishfpm_t *e = bishfpm_create_with_options(&c, &o);
+    assert(e != NULL);
+    capture_t cap = {0};
+    cap.expected = "a\037b\037c";
+    const char *tags[] = {"x1", "x2", "x3", "x4", "x5"};
+    for (int i = 0; i < 4; i++) {
+      const char *ev[] = {"a", "b", "c", tags[i]};
+      assert(bishfpm_add_event(e, "g", 1000, ev, 4, capture_cb, &cap) == 0);
+    }
+    const char *ev5[] = {"a", "b", "c", tags[4]};
+    assert(bishfpm_add_event(e, "g", 1000, ev5, 4, capture_cb, &cap) == 1);
+    assert(cap.exact_match == 1);
+    assert(fabs(cap.last_exact_rate - 5.0) < 1e-6);
+    assert(isinf(cap.last_exact_upper) && isinf(cap.last_exact_error));
+    bishfpm_count_bounds_t b;
+    assert(bishfpm_pattern_bounds(e, "g", "a\037b\037c", 1000, &b) && b.known &&
+           b.resident && fabs(b.lower - 4.0) < 1e-6 &&
+           fabs(b.upper - 4.0) < 1e-6);
+    bishfpm_free(e);
+  }
+
+  /* 2) mid-burst field shift + 1-off glitch suppression (SS and FSS) */
+  const backend_kind_t shift_backends[] = {BACKEND_SS, BACKEND_FSS};
+  for (size_t bi = 0; bi < sizeof(shift_backends) / sizeof(shift_backends[0]);
+       bi++) {
+    bishfpm_config_t c;
+    bishfpm_config_default(&c);
+    c.ewma_half_life_ms = 1000000.0;
+    c.surge_mode = BISHFPM_SURGE_NONE;
+    c.item_rate_threshold = 0.0;
+    c.min_pattern_rate = 5.0;
+    c.promotion_fraction = 0.0;
+    c.closure_ratio = 0.90;
+    c.trigger_cooldown_ms = 60000;
+    c.max_groups = 1;
+    bishfpm_t *e =
+        create_backend(shift_backends[bi], &c, BISHFPM_MEMORY_CONSERVATIVE);
+    assert(e != NULL);
+    const char *v1[] = {"a", "b", "c", "x1"};
+    const char *v2[] = {"a", "b", "c", "x2"};
+    int v1_alerts = 0;
+    for (int i = 0; i < 10; i++)
+      v1_alerts += bishfpm_add_event(e, "g", 1000, v1, 4, NULL, NULL);
+    assert(v1_alerts == 1);
+    /* 1st event of v2: {a,b,c} inherits 10 -> effective 11, suppressed by live
+     * genitor v1 (10 >= 0.9*11 = 9.9); certified store count stays 1.0 */
+    capture_t cap = {0};
+    cap.expected = "a\037b\037c";
+    assert(bishfpm_add_event(e, "g", 1000, v2, 4, capture_cb, &cap) == 0);
+    bishfpm_count_bounds_t b;
+    assert(bishfpm_pattern_bounds(e, "g", "a\037b\037c", 1000, &b) && b.known &&
+           b.resident && fabs(b.lower - 1.0) < 1e-6 &&
+           fabs(b.upper - 1.0) < 1e-6);
+    /* 2nd event of v2: {a,b,c} reaches effective 12 (10 < 0.9*12) and fires */
+    assert(bishfpm_add_event(e, "g", 1000, v2, 4, capture_cb, &cap) == 1);
+    assert(cap.exact_match == 1);
+    assert(fabs(cap.last_exact_rate - 12.0) < 1e-6);
+    assert(isinf(cap.last_exact_upper));
+    assert(bishfpm_pattern_bounds(e, "g", "a\037b\037c", 1000, &b) && b.known &&
+           b.resident && fabs(b.lower - 2.0) < 1e-6 &&
+           fabs(b.upper - 2.0) < 1e-6);
+    bishfpm_free(e);
+  }
+
+  /* 3) strict-subset root E < R even at e_count == min_itemset_order, including
+   * resident follow-up closure check on event 2 of 20-event parent */
+  {
+    bishfpm_config_t c;
+    bishfpm_config_default(&c);
+    c.ewma_half_life_ms = 1000000.0;
+    c.surge_mode = BISHFPM_SURGE_NONE;
+    c.item_rate_threshold = 0.0;
+    c.min_itemset_order = 2;
+    c.min_pattern_rate = 5.0;
+    c.promotion_fraction = 0.0;
+    c.closure_ratio = 0.90;
+    c.trigger_cooldown_ms = 60000;
+    c.max_groups = 1;
+    bishfpm_t *e = bishfpm_create(&c);
+    assert(e != NULL);
+    const char *abc[] = {"a", "b", "c"};
+    const char *ab[] = {"a", "b"};
+    for (int i = 0; i < 20; i++)
+      assert(bishfpm_add_event(e, "g", 1000, abc, 3, NULL, NULL) >= 0);
+    capture_t cap = {0};
+    cap.expected = "a\037b";
+    /* 1st and 2nd {a,b}: effective 21 and 22, both closed by live 20 */
+    assert(bishfpm_add_event(e, "g", 1000, ab, 2, capture_cb, &cap) == 0);
+    assert(bishfpm_add_event(e, "g", 1000, ab, 2, capture_cb, &cap) == 0);
+    bishfpm_count_bounds_t b;
+    assert(bishfpm_pattern_bounds(e, "g", "a\037b", 1000, &b) && b.known &&
+           b.resident && fabs(b.lower - 2.0) < 1e-6);
+    /* 3rd {a,b} reaches effective 23 (20 < 0.9*23) and fires immediately */
+    assert(bishfpm_add_event(e, "g", 1000, ab, 2, capture_cb, &cap) == 1);
+    assert(cap.exact_match == 1);
+    assert(fabs(cap.last_exact_rate - 23.0) < 1e-6);
+    bishfpm_free(e);
+  }
+
+  /* 4) genitor below support bar does not suppress, and resident patterns never
+   * double-count their genitor on subsequent events */
+  {
+    bishfpm_config_t c;
+    bishfpm_config_default(&c);
+    c.ewma_half_life_ms = 1000000.0;
+    c.surge_mode = BISHFPM_SURGE_NONE;
+    c.item_rate_threshold = 0.0;
+    c.min_pattern_rate = 5.0;
+    c.promotion_fraction = 0.0;
+    c.closure_ratio = 0.90;
+    c.trigger_cooldown_ms = 0;
+    c.max_groups = 1;
+    bishfpm_t *e = bishfpm_create(&c);
+    assert(e != NULL);
+    const char *v1[] = {"a", "b", "c", "x1"};
+    const char *v2[] = {"a", "b", "c", "x2"};
+    const char *v3[] = {"a", "b", "c", "x3"};
+    for (int i = 0; i < 4; i++)
+      assert(bishfpm_add_event(e, "g", 1000, v1, 4, NULL, NULL) == 0);
+    capture_t cap = {0};
+    cap.expected = "a\037b\037c";
+    assert(bishfpm_add_event(e, "g", 1000, v2, 4, capture_cb, &cap) == 1);
+    assert(cap.exact_match == 1 && fabs(cap.last_exact_rate - 5.0) < 1e-6);
+    /* v3 increments already-resident {a,b,c} by +1 only (6.0, not 10.0) */
+    assert(bishfpm_add_event(e, "g", 1000, v3, 4, capture_cb, &cap) == 1);
+    assert(cap.exact_match == 2 && fabs(cap.last_exact_rate - 6.0) < 1e-6);
+    bishfpm_count_bounds_t b;
+    assert(bishfpm_pattern_bounds(e, "g", "a\037b\037c", 1000, &b) && b.known &&
+           b.resident && fabs(b.lower - 2.0) < 1e-6);
+    bishfpm_free(e);
+  }
+
+  /* 5) genitor closure only runs with comparable support:
+   * 5a) plugins without GENITOR_INHERITANCE (HeavyKeeper, USS, WavingSketch)
+   *     retain their v2 contract and must not suppress post-shift alerts
+   *     against an incomparable parent count */
+  const backend_kind_t non_genitor[] = {BACKEND_HK, BACKEND_USS, BACKEND_WS};
+  for (size_t bi = 0; bi < sizeof(non_genitor) / sizeof(non_genitor[0]); bi++) {
+    bishfpm_config_t c;
+    bishfpm_config_default(&c);
+    c.ewma_half_life_ms = 1000000.0;
+    c.surge_mode = BISHFPM_SURGE_NONE;
+    c.item_rate_threshold = 0.0;
+    c.min_pattern_rate = 5.0;
+    c.promotion_fraction = 0.0;
+    c.closure_ratio = 0.90;
+    c.trigger_cooldown_ms = 60000;
+    c.max_groups = 1;
+    bishfpm_t *e =
+        create_backend(non_genitor[bi], &c, BISHFPM_MEMORY_CONSERVATIVE);
+    assert(e != NULL);
+    const char *v1[] = {"a", "b", "c", "x1"};
+    for (int i = 0; i < 20; i++)
+      assert(bishfpm_add_event(e, "g", 1000, v1, 4, NULL, NULL) >= 0);
+    capture_t cap = {0};
+    cap.expected = "a\037b\037c";
+    const char *tags[] = {"y1", "y2", "y3", "y4", "y5", "y6"};
+    for (int i = 0; i < 6; i++) {
+      const char *ev[] = {"a", "b", "c", tags[i]};
+      assert(bishfpm_add_event(e, "g", 1000, ev, 4, capture_cb, &cap) >= 0);
+    }
+    assert(cap.exact_match == 1);
+    bishfpm_free(e);
+  }
+
+  /* 5b) already-resident subset without inherited support must not be
+   * suppressed by an incomparable larger genitor */
+  {
+    bishfpm_config_t c;
+    bishfpm_config_default(&c);
+    c.ewma_half_life_ms = 1000000.0;
+    c.surge_mode = BISHFPM_SURGE_NONE;
+    c.item_rate_threshold = 0.0;
+    c.min_pattern_rate = 5.0;
+    c.promotion_fraction = 0.0;
+    c.closure_ratio = 0.90;
+    c.intersection_capacity = 2;
+    c.trigger_cooldown_ms = 60000;
+    c.max_groups = 1;
+    bishfpm_t *e = bishfpm_create(&c);
+    assert(e != NULL);
+    const char *abc[] = {"a", "b", "c"};
+    const char *d1[] = {"d1", "d2"};
+    const char *e1[] = {"e1", "e2"};
+    const char *v1[] = {"a", "b", "c", "x1"};
+    /* admit {a,b,c} in store (count=1), then evict it from the 2-slot
+     * intersect index while it remains resident in store */
+    assert(bishfpm_add_event(e, "g", 1000, abc, 3, NULL, NULL) == 0);
+    assert(bishfpm_add_event_weighted(e, "g", 1000, d1, 2, 50, NULL, NULL) >=
+           0);
+    assert(bishfpm_add_event_weighted(e, "g", 1000, e1, 2, 50, NULL, NULL) >=
+           0);
+    /* grow {a,b,c,x1} to 60 so it occupies an intersect slot while {a,b,c}
+     * stays at certified count 1 without inherited support */
+    assert(bishfpm_add_event_weighted(e, "g", 1000, v1, 4, 60, NULL, NULL) >=
+           0);
+    capture_t cap = {0};
+    cap.expected = "a\037b\037c";
+    const char *tags[] = {"y1", "y2", "y3", "y4"};
+    for (int i = 0; i < 4; i++) {
+      const char *ev[] = {"a", "b", "c", tags[i]};
+      assert(bishfpm_add_event(e, "g", 1000, ev, 4, capture_cb, &cap) >= 0);
+    }
+    /* {a,b,c} reaches certified 5.0 (< 60.0) and must alert */
+    assert(cap.exact_match == 1);
+    assert(fabs(cap.last_exact_rate - 5.0) < 1e-6);
+    bishfpm_free(e);
+  }
+
+  /* 6) parent identity survives pass-1 intersect_upsert eviction when
+   * intersection_capacity is tiny (parent still resident in store) */
+  {
+    bishfpm_config_t c;
+    bishfpm_config_default(&c);
+    c.ewma_half_life_ms = 1000000.0;
+    c.surge_mode = BISHFPM_SURGE_NONE;
+    c.item_rate_threshold = 0.0;
+    c.min_pattern_rate = 5.0;
+    c.promotion_fraction = 0.0;
+    c.closure_ratio = 0.90;
+    c.intersection_capacity = 2;
+    c.trigger_cooldown_ms = 60000;
+    c.max_groups = 1;
+    bishfpm_t *e = bishfpm_create(&c);
+    assert(e != NULL);
+    const char *v1[] = {"a", "b", "c", "x1"};
+    const char *heavy[] = {"p", "q", "r"};
+    const char *v2[] = {"a", "b", "c", "x2"};
+    for (int i = 0; i < 10; i++)
+      assert(bishfpm_add_event(e, "g", 1000, v1, 4, NULL, NULL) >= 0);
+    assert(bishfpm_add_event_weighted(e, "g", 1000, heavy, 3, 50, NULL, NULL) >=
+           0);
+    /* both intersect slots are full (v1=10, heavy=50); upserting v2 + {a,b,c}
+     * evicts v1 from intersect_index, yet v1 stays resident in store and must
+     * still suppress the 1-off glitch */
+    capture_t cap = {0};
+    cap.expected = "a\037b\037c";
+    assert(bishfpm_add_event(e, "g", 1000, v2, 4, capture_cb, &cap) == 0);
+    assert(cap.exact_match == 0);
+    assert(bishfpm_add_event(e, "g", 1000, v2, 4, capture_cb, &cap) == 1);
+    assert(cap.exact_match == 1);
+    assert(fabs(cap.last_exact_rate - 12.0) < 1e-6);
+    bishfpm_free(e);
+  }
+
+  /* 7) parent evidence collection finishes past max_intersections_per_event
+   * when an exact-subset hit fills the last candidate slot before a strict
+   * superset hit */
+  {
+    bishfpm_config_t c;
+    bishfpm_config_default(&c);
+    c.ewma_half_life_ms = 1000000.0;
+    c.surge_mode = BISHFPM_SURGE_NONE;
+    c.item_rate_threshold = 0.0;
+    c.min_pattern_rate = 5.0;
+    c.promotion_fraction = 0.0;
+    c.closure_ratio = 0.90;
+    c.max_intersections_per_event = 1;
+    c.trigger_cooldown_ms = 60000;
+    c.max_groups = 1;
+    bishfpm_t *e = bishfpm_create(&c);
+    assert(e != NULL);
+    const char *v1[] = {"a", "b", "c", "x1"};
+    const char *v2[] = {"a", "b", "c", "x2"};
+    for (int i = 0; i < 20; i++)
+      assert(bishfpm_add_event(e, "g", 1000, v1, 4, NULL, NULL) >= 0);
+    capture_t cap = {0};
+    cap.expected = "a\037b\037c";
+    /* event 1 of v2: {a,b,c} gets effective 21 (suppressed by v1=20) */
+    assert(bishfpm_add_event(e, "g", 1000, v2, 4, capture_cb, &cap) == 0);
+    /* event 2 of v2: {a,b,c} (rate 21, exact subset) sorts ahead of v1 (rate
+     * 20, strict superset) and fills max_intersections_per_event=1; continuing
+     * the scan still attaches v1=20 so effective 22 remains suppressed */
+    assert(bishfpm_add_event(e, "g", 1000, v2, 4, capture_cb, &cap) == 0);
+    /* event 3 of v2: effective 23 clears 20 < 0.9*23 and alerts */
+    assert(bishfpm_add_event(e, "g", 1000, v2, 4, capture_cb, &cap) == 1);
+    assert(cap.exact_match == 1);
+    assert(fabs(cap.last_exact_rate - 23.0) < 1e-6);
+    bishfpm_free(e);
+  }
+
+  /* 8) subsumption compares effective support on both sides so an active
+   * subset that alerted with inherited support subsumes weaker supersets */
+  {
+    bishfpm_config_t c;
+    bishfpm_config_default(&c);
+    c.ewma_half_life_ms = 1000000.0;
+    c.surge_mode = BISHFPM_SURGE_NONE;
+    c.item_rate_threshold = 0.0;
+    c.min_itemset_order = 2;
+    c.min_pattern_rate = 5.0;
+    c.promotion_fraction = 0.0;
+    c.closure_ratio = 0.90;
+    c.subsumption_ratio = 0.50;
+    c.trigger_cooldown_ms = 60000;
+    c.max_groups = 1;
+    bishfpm_t *e = bishfpm_create(&c);
+    assert(e != NULL);
+    const char *v1[] = {"a", "b", "x1"};
+    const char *v2[] = {"a", "b", "x2"};
+    const char *vy[] = {"a", "b", "y"};
+    for (int i = 0; i < 10; i++)
+      assert(bishfpm_add_event(e, "g", 1000, v1, 3, NULL, NULL) >= 0);
+    /* 2x v2 -> {a,b} alerts at effective 12 (certified 2 + inherited 10) and
+     * enters active cooldown */
+    capture_t cap = {0};
+    cap.expected = "a\037b";
+    assert(bishfpm_add_event(e, "g", 1000, v2, 3, capture_cb, &cap) == 0);
+    assert(bishfpm_add_event(e, "g", 1000, v2, 3, capture_cb, &cap) == 1);
+    assert(cap.exact_match == 1 && fabs(cap.last_exact_rate - 12.0) < 1e-6);
+    /* 5x {a,b,y}: reaches 5.0 while {a,b} has certified 7.0 + inherited 10.0 =
+     * 17.0; 5.0 >= 0.5*7.0 (would alert with store-only parent_rate), but
+     * 5.0 < 0.5*17.0 so {a,b,y} must be subsumed */
+    int vy_alerts = 0;
+    for (int i = 0; i < 5; i++)
+      vy_alerts += bishfpm_add_event(e, "g", 1000, vy, 3, NULL, NULL);
+    assert(vy_alerts == 0);
+    bishfpm_free(e);
+  }
+
+  /* 9) subsumption uses the current event's subset support from candidates[]
+   * even when pass 1.75 evicts that subset from a tiny intersect index */
+  {
+    bishfpm_config_t c;
+    bishfpm_config_default(&c);
+    c.ewma_half_life_ms = 1000000.0;
+    c.surge_mode = BISHFPM_SURGE_NONE;
+    c.item_rate_threshold = 0.0;
+    c.min_itemset_order = 2;
+    c.min_pattern_rate = 5.0;
+    c.promotion_fraction = 0.0;
+    c.closure_ratio = 0.90;
+    c.subsumption_ratio = 0.50;
+    c.intersection_capacity = 2;
+    c.trigger_cooldown_ms = 60000;
+    c.max_groups = 1;
+    bishfpm_t *e = bishfpm_create(&c);
+    assert(e != NULL);
+    const char *v1[] = {"a", "b", "c", "x1"};
+    const char *v2[] = {"a", "b", "c", "x2"};
+    const char *dez[] = {"d", "e", "z"};
+    const char *abcde[] = {"a", "b", "c", "d", "e"};
+    for (int i = 0; i < 10; i++)
+      assert(bishfpm_add_event(e, "g", 1000, v1, 4, NULL, NULL) >= 0);
+    /* 2x v2 -> {a,b,c} alerts at effective 12 (certified 2 + inherited 10) and
+     * enters active cooldown */
+    capture_t cap = {0};
+    cap.expected = "a\037b\037c";
+    assert(bishfpm_add_event(e, "g", 1000, v2, 4, capture_cb, &cap) == 0);
+    assert(bishfpm_add_event(e, "g", 1000, v2, 4, capture_cb, &cap) == 1);
+    assert(cap.exact_match == 1 && fabs(cap.last_exact_rate - 12.0) < 1e-6);
+    /* fill the 2nd intersect slot with {d,e,z}=50 (leaving {a,b,c}=12 and
+     * {d,e,z}=50 in the 2-slot index) */
+    assert(bishfpm_add_event_weighted(e, "g", 1000, dez, 3, 50, NULL, NULL) >=
+           0);
+    /* {a,b,c,d,e} weight 5 collects cands[0]={a,b,c,d,e}(5),
+     * cands[1]={a,b,c}(7+10=17), cands[2]={d,e}(5+50=55); upserting cands[2]
+     * evicts {a,b,c} from the 2-slot index, yet pass-2 subsumption must still
+     * see cands[1]=17 and suppress {a,b,c,d,e} (5 < 0.5*17, vs 5 >= 0.5*7) */
+    capture_t cap_sup = {0};
+    cap_sup.expected = "a\037b\037c\037d\037e";
+    assert(bishfpm_add_event_weighted(e, "g", 1000, abcde, 5, 5, capture_cb,
+                                      &cap_sup) >= 0);
+    assert(cap_sup.exact_match == 0);
+    bishfpm_free(e);
+  }
+
+  /* 10) active-cooldown subset NOT in cands[] (capped out by
+   * max_intersections_per_event) keeps its inherited support in grp->intersect
+   * through pass-2 subsumption because intersect_upsert runs after pass 2 */
+  {
+    bishfpm_config_t c;
+    bishfpm_config_default(&c);
+    c.ewma_half_life_ms = 1000000.0;
+    c.surge_mode = BISHFPM_SURGE_NONE;
+    c.item_rate_threshold = 0.0;
+    c.min_itemset_order = 2;
+    c.min_pattern_rate = 5.0;
+    c.promotion_fraction = 0.0;
+    c.closure_ratio = 0.90;
+    c.subsumption_ratio = 0.50;
+    c.intersection_capacity = 2;
+    c.max_intersections_per_event = 1;
+    c.trigger_cooldown_ms = 60000;
+    c.max_groups = 1;
+    bishfpm_t *e = bishfpm_create(&c);
+    assert(e != NULL);
+    const char *v1[] = {"a", "b", "x1"};
+    const char *v2[] = {"a", "b", "x2"};
+    const char *abcz[] = {"a", "b", "c", "z"};
+    const char *abcd[] = {"a", "b", "c", "d"};
+    for (int i = 0; i < 10; i++)
+      assert(bishfpm_add_event(e, "g", 1000, v1, 3, NULL, NULL) >= 0);
+    /* 2x v2 -> {a,b} alerts at effective 12 (certified 2 + inherited 10) and
+     * enters active cooldown */
+    capture_t cap = {0};
+    cap.expected = "a\037b";
+    assert(bishfpm_add_event(e, "g", 1000, v2, 3, capture_cb, &cap) == 0);
+    assert(bishfpm_add_event(e, "g", 1000, v2, 3, capture_cb, &cap) == 1);
+    assert(cap.exact_match == 1 && fabs(cap.last_exact_rate - 12.0) < 1e-6);
+    /* place {a,b,c,z}=50 into the 2nd slot (index holds {a,b}=12, {a,b,c,z}=50)
+     */
+    assert(bishfpm_add_event_weighted(e, "g", 1000, abcz, 4, 50, NULL, NULL) >=
+           0);
+    /* {a,b,c,d} weight 5 with max_intersections_per_event=1 selects only
+     * cands[1]={a,b,c} (overlap 3 > 2), so {a,b} is NOT in cands[]; deferring
+     * intersect_upsert until after pass 2 keeps {a,b}=12 intact for subsumption
+     * (5 < 0.5*12, vs 5 >= 0.5*2 if {a,b} were evicted before pass 2) */
+    capture_t cap_sup = {0};
+    cap_sup.expected = "a\037b\037c\037d";
+    assert(bishfpm_add_event_weighted(e, "g", 1000, abcd, 4, 5, capture_cb,
+                                      &cap_sup) >= 0);
+    assert(cap_sup.exact_match == 0);
+    bishfpm_free(e);
+  }
+}
+
 int main(void) {
   test_36_field_all_backends();
   test_facet_partitioning_and_overflow();
@@ -2390,6 +2836,7 @@ int main(void) {
   test_intersect_single_slot_128_items();
   test_closure_requires_live_residency();
   test_rejected_event_defers_intersect_eviction();
+  test_genitor_inheritance();
   puts("test_wide passed.");
   return 0;
 }

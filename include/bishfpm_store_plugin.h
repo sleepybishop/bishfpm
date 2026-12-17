@@ -31,6 +31,12 @@ extern "C" {
  * public bounds remain unknown. Without this bit, lower must remain zero and
  * heuristic alerts retain their estimate-based policy. No v1 layout changes. */
 #define BISHFPM_STORE_ALERT_EVIDENCE UINT64_C(16)
+/* requires RESIDENT_BOUNDS or ALERT_EVIDENCE. opts into host-side strict
+ * superset lower-bound inheritance for promotion, lift, closure, and subset
+ * suppression. alerts carrying inherited mass report INFINITY for
+ * pattern_upper_bound and pattern_error; bishfpm_pattern_bounds stays strictly
+ * store-certified. */
+#define BISHFPM_STORE_GENITOR_INHERITANCE UINT64_C(32)
 
 typedef struct {
   void *context;

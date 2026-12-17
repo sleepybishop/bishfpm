@@ -588,8 +588,353 @@ static void evidence_policy(void) {
     bishfpm_free(e);
   }
 }
+static double retained_prior;
+static bool retained_hit;
+static double tighten_step;
+static unsigned tighten_calls;
+static unsigned query_count;
+static double parent_tighten_lower;
+static bishfpm_store_count_t counting_query(const void *raw, const char *key,
+                                            size_t len, uint64_t hash,
+                                            uint64_t now) {
+  query_count++;
+  return exact_text_store.query_text(raw, key, len, hash, now);
+}
+static bishfpm_store_count_t parent_tighten_query(const void *raw,
+                                                  const char *key, size_t len,
+                                                  uint64_t hash, uint64_t now) {
+  bishfpm_store_count_t r =
+      exact_text_store.query_text(raw, key, len, hash, now);
+  if (r.resident && parent_tighten_lower > 0.0 && len == 7 &&
+      memcmp(key, "a\037b\037c\037d", 7) == 0) {
+    r.lower = parent_tighten_lower;
+    if (r.upper < r.lower)
+      r.upper = r.lower;
+  }
+  return r;
+}
+static bishfpm_store_count_t retained_update(void *raw, const char *key,
+                                             size_t len, uint64_t hash,
+                                             double weight, uint64_t now) {
+  if (weight > 0.0 && len == 5 && memcmp(key, "a\037b\037c", 5) == 0 &&
+      !retained_hit) {
+    retained_hit = true;
+    /* simulate a certified plugin restoring retained prior exact history on
+     * admission (lower = prior + weight > weight) */
+    bishfpm_store_count_t r = exact_text_store.update_text(
+        raw, key, len, hash, retained_prior + weight, now);
+    r.outcome = BISHFPM_UPDATE_ADMITTED;
+    return r;
+  }
+  return exact_text_store.update_text(raw, key, len, hash, weight, now);
+}
+static bishfpm_store_count_t tightening_update(void *raw, const char *key,
+                                               size_t len, uint64_t hash,
+                                               double weight, uint64_t now) {
+  if (weight > 0.0 && len == 5 && memcmp(key, "a\037b\037c", 5) == 0) {
+    tighten_calls++;
+    if (tighten_calls == 2 && tighten_step > 0.0) {
+      /* simulate a certified bound tightening on a resident update by
+       * recovering pre-admission history (lower jumps by weight + step) */
+      return exact_text_store.update_text(raw, key, len, hash,
+                                          weight + tighten_step, now);
+    }
+  }
+  return exact_text_store.update_text(raw, key, len, hash, weight, now);
+}
+static double genitor_cb_rate;
+static double genitor_cb_upper;
+static double genitor_cb_frac;
+static unsigned genitor_cb_hits;
+static void genitor_cb(const char *group, const bishfpm_trigger_t *t,
+                       void *ctx) {
+  (void)group;
+  const char *want = ctx;
+  if (strcmp(t->pattern, want) == 0) {
+    genitor_cb_hits++;
+    genitor_cb_rate = t->pattern_rate;
+    genitor_cb_upper = t->pattern_upper_bound;
+    genitor_cb_frac = t->rate_fraction;
+  }
+}
+static void genitor_plugin_contract(void) {
+  bishfpm_config_t c = config();
+  c.ewma_half_life_ms = 1000.0;
+  c.min_itemset_order = 2;
+  c.max_itemset_order = 4;
+  c.min_pattern_rate = 5.0;
+  c.intersection_capacity = 16;
+  c.closure_ratio = 0.0;
+  c.trigger_cooldown_ms = 0;
+  exact_store_options_t raw = {16, BISHFPM_STORE_TEXT, "gen"};
+
+  /* capability validation: GENITOR_INHERITANCE requires RESIDENT_BOUNDS or
+   * ALERT_EVIDENCE (never bare or raw-estimate-only HEURISTIC_ESTIMATES) */
+  bishfpm_store_descriptor_t d = exact_text_store;
+  d.capabilities = BISHFPM_STORE_GENITOR_INHERITANCE;
+  assert(!bishfpm_create_with_store(&c, NULL, &d, &raw, sizeof(raw)));
+  d.capabilities =
+      BISHFPM_STORE_HEURISTIC_ESTIMATES | BISHFPM_STORE_GENITOR_INHERITANCE;
+  assert(!bishfpm_create_with_store(&c, NULL, &d, &raw, sizeof(raw)));
+  d.capabilities = BISHFPM_STORE_HEURISTIC_ESTIMATES |
+                   BISHFPM_STORE_ALERT_EVIDENCE |
+                   BISHFPM_STORE_GENITOR_INHERITANCE;
+  bishfpm_t *ok_ev = bishfpm_create_with_store(&c, NULL, &d, &raw, sizeof(raw));
+  assert(ok_ev != NULL);
+  bishfpm_free(ok_ev);
+
+  /* default exact_text_store (no GENITOR_INHERITANCE) stays pure v2: no
+   * inherited alerts and finite certified upper bounds */
+  const char *v1[] = {"a", "b", "c", "x1"};
+  const char *v2[] = {"a", "b", "c", "x2"};
+  const char *core[] = {"a", "b", "c"};
+  {
+    bishfpm_t *e = bishfpm_create_with_store(&c, NULL, &exact_text_store, &raw,
+                                             sizeof(raw));
+    assert(e != NULL);
+    for (int i = 0; i < 10; i++)
+      assert(bishfpm_add_event(e, "g", 1000, v1, 4, NULL, NULL) >= 0);
+    genitor_cb_hits = 0;
+    assert(bishfpm_add_event(e, "g", 1000, v2, 4, genitor_cb,
+                             (void *)"a\037b\037c") == 0);
+    assert(genitor_cb_hits == 0);
+    for (int i = 0; i < 4; i++)
+      assert(bishfpm_add_event(e, "g", 1000, v2, 4, genitor_cb,
+                               (void *)"a\037b\037c") >= 0);
+    assert(genitor_cb_hits == 1 && fabs(genitor_cb_rate - 5.0) < 1e-6 &&
+           fabs(genitor_cb_upper - 5.0) < 1e-6);
+    bishfpm_free(e);
+  }
+
+  /* zero-weight late query on an opt-in plugin preserves inherited_lower */
+  {
+    bishfpm_config_t zc = c;
+    zc.min_itemset_order = 3;
+    zc.min_pattern_rate = 12.0;
+    d = exact_text_store;
+    d.capabilities |= BISHFPM_STORE_GENITOR_INHERITANCE;
+    bishfpm_t *e = bishfpm_create_with_store(&zc, NULL, &d, &raw, sizeof(raw));
+    assert(e != NULL);
+    for (int i = 0; i < 10; i++)
+      assert(bishfpm_add_event(e, "g", 2000000, v1, 4, NULL, NULL) == 0);
+    /* v2 admits {a,b,c} with certified 1 + inherited 10 = 11 (< 12) */
+    assert(bishfpm_add_event(e, "g", 2000000, v2, 4, NULL, NULL) == 0);
+    /* very late {a,b,c} at t=0 underflows effective_weight to 0.0 -> plugin
+     * returns BISHFPM_UPDATE_ZERO (was_present=false); must preserve 10.0 */
+    assert(bishfpm_add_event(e, "g", 0, core, 3, NULL, NULL) == 0);
+    /* next {a,b,c} reaches certified 2 + inherited 10 = 12 and alerts */
+    genitor_cb_hits = 0;
+    assert(bishfpm_add_event(e, "g", 2000000, core, 3, genitor_cb,
+                             (void *)"a\037b\037c") == 1);
+    assert(genitor_cb_hits == 1 && fabs(genitor_cb_rate - 12.0) < 1e-6 &&
+           isinf(genitor_cb_upper));
+    bishfpm_free(e);
+  }
+
+  /* certified opt-in plugin retaining prior history on admission never
+   * double-counts: effective = fmax(prior + w, genitor + w) */
+  for (int tc = 0; tc < 2; tc++) {
+    retained_prior = tc == 0 ? 10.0 : 3.0;
+    retained_hit = false;
+    d = exact_text_store;
+    d.capabilities |= BISHFPM_STORE_GENITOR_INHERITANCE;
+    d.update_text = retained_update;
+    bishfpm_t *e = bishfpm_create_with_store(&c, NULL, &d, &raw, sizeof(raw));
+    assert(e != NULL);
+    for (int i = 0; i < 10; i++)
+      assert(bishfpm_add_event(e, "g", 1000, v1, 4, NULL, NULL) >= 0);
+    genitor_cb_hits = 0;
+    assert(bishfpm_add_event(e, "g", 1000, v2, 4, genitor_cb,
+                             (void *)"a\037b\037c") == 1);
+    assert(genitor_cb_hits == 1 && fabs(genitor_cb_rate - 11.0) < 1e-6 &&
+           genitor_cb_frac <= 1.0 + 1e-9);
+    if (tc == 0)
+      assert(fabs(genitor_cb_upper - 11.0) < 1e-6);
+    else
+      assert(isinf(genitor_cb_upper));
+    bishfpm_free(e);
+  }
+
+  /* reconcile inherited support when a certified plugin tightens its lower
+   * bound on a subsequent resident update (full and partial tightening) */
+  for (int tc = 0; tc < 2; tc++) {
+    tighten_step = tc == 0 ? 10.0 : 4.0;
+    tighten_calls = 0;
+    d = exact_text_store;
+    d.capabilities |= BISHFPM_STORE_GENITOR_INHERITANCE;
+    d.update_text = tightening_update;
+    bishfpm_t *e = bishfpm_create_with_store(&c, NULL, &d, &raw, sizeof(raw));
+    assert(e != NULL);
+    for (int i = 0; i < 10; i++)
+      assert(bishfpm_add_event(e, "g", 1000, v1, 4, NULL, NULL) >= 0);
+    /* event 1 of v2: {a,b,c} admitted at lower=1 + inherited=10 = 11 */
+    genitor_cb_hits = 0;
+    assert(bishfpm_add_event(e, "g", 1000, v2, 4, genitor_cb,
+                             (void *)"a\037b\037c") == 1);
+    assert(genitor_cb_hits == 1 && fabs(genitor_cb_rate - 11.0) < 1e-6);
+    /* event 2 of v2: certified lower jumps by 1 + tighten_step -> inherited
+     * reconciles down by tighten_step so effective stays exact 12.0 */
+    assert(bishfpm_add_event(e, "g", 1000, v2, 4, genitor_cb,
+                             (void *)"a\037b\037c") == 1);
+    assert(genitor_cb_hits == 2 && fabs(genitor_cb_rate - 12.0) < 1e-6 &&
+           genitor_cb_frac <= 1.0 + 1e-9);
+    if (tc == 0)
+      assert(fabs(genitor_cb_upper - 12.0) < 1e-6);
+    else
+      assert(isinf(genitor_cb_upper));
+    bishfpm_free(e);
+  }
+
+  /* closure stays intact when the store already covers the parent's support
+   * (both on admission via retained history and after resident tightening) */
+  {
+    bishfpm_config_t cc = c;
+    cc.closure_ratio = 0.90;
+    cc.trigger_cooldown_ms = 60000;
+
+    retained_prior = 10.0;
+    retained_hit = false;
+    d = exact_text_store;
+    d.capabilities |= BISHFPM_STORE_GENITOR_INHERITANCE;
+    d.update_text = retained_update;
+    bishfpm_t *e = bishfpm_create_with_store(&cc, NULL, &d, &raw, sizeof(raw));
+    assert(e != NULL);
+    for (int i = 0; i < 10; i++)
+      assert(bishfpm_add_event(e, "g", 1000, v1, 4, NULL, NULL) >= 0);
+    /* event 1 of v2: lower=11 covers v1=10 (inherited=0, genitor_covered=true)
+     * and must still be suppressed by live v1=10 (10 >= 0.9*11) */
+    genitor_cb_hits = 0;
+    assert(bishfpm_add_event(e, "g", 1000, v2, 4, genitor_cb,
+                             (void *)"a\037b\037c") == 0);
+    assert(genitor_cb_hits == 0);
+    /* event 2 of v2: lower=12 clears 10 < 0.9*12 and alerts */
+    assert(bishfpm_add_event(e, "g", 1000, v2, 4, genitor_cb,
+                             (void *)"a\037b\037c") == 1);
+    assert(genitor_cb_hits == 1 && fabs(genitor_cb_rate - 12.0) < 1e-6);
+    bishfpm_free(e);
+
+    tighten_step = 20.0;
+    tighten_calls = 0;
+    d = exact_text_store;
+    d.capabilities |= BISHFPM_STORE_GENITOR_INHERITANCE;
+    d.update_text = tightening_update;
+    e = bishfpm_create_with_store(&cc, NULL, &d, &raw, sizeof(raw));
+    assert(e != NULL);
+    for (int i = 0; i < 20; i++)
+      assert(bishfpm_add_event(e, "g", 1000, v1, 4, NULL, NULL) >= 0);
+    genitor_cb_hits = 0;
+    assert(bishfpm_add_event(e, "g", 1000, v2, 4, genitor_cb,
+                             (void *)"a\037b\037c") == 0);
+    /* event 2 of v2: lower tightens to 22 (inherited reconciles to 0), yet
+     * genitor_covered preserves closure against live v1=20 (20 >= 0.9*22) */
+    assert(bishfpm_add_event(e, "g", 1000, v2, 4, genitor_cb,
+                             (void *)"a\037b\037c") == 0);
+    assert(genitor_cb_hits == 0);
+    /* event 3 of v2: lower=23 clears 20 < 0.9*23 and alerts */
+    assert(bishfpm_add_event(e, "g", 1000, v2, 4, genitor_cb,
+                             (void *)"a\037b\037c") == 1);
+    assert(genitor_cb_hits == 1 && fabs(genitor_cb_rate - 23.0) < 1e-6);
+    bishfpm_free(e);
+  }
+
+  /* resident minimum-order root below promotion skips parent index scan */
+  {
+    bishfpm_config_t sc = c;
+    sc.min_itemset_order = 2;
+    sc.max_itemset_order = 3;
+    sc.min_pattern_rate = 10.0;
+    sc.closure_ratio = 0.90;
+    d = exact_text_store;
+    d.capabilities |= BISHFPM_STORE_GENITOR_INHERITANCE;
+    d.query_text = counting_query;
+    bishfpm_t *e = bishfpm_create_with_store(&sc, NULL, &d, &raw, sizeof(raw));
+    assert(e != NULL);
+    for (int i = 0; i < 4; i++)
+      assert(bishfpm_add_event(e, "g", 1000, abc, 3, NULL, NULL) == 0);
+    /* 1st {a,b}: non-resident -> inherits 4, effective 5 (< 10) */
+    assert(bishfpm_add_event(e, "g", 1000, ab, 2, NULL, NULL) == 0);
+    /* 2nd..5th {a,b}: resident with max_eff = 6..9 (< 10) -> skips parent
+     * scan (only the 1 root residency query runs per event) */
+    for (int i = 0; i < 4; i++) {
+      query_count = 0;
+      assert(bishfpm_add_event(e, "g", 1000, ab, 2, NULL, NULL) == 0);
+      assert(query_count == 1);
+    }
+    /* 6th {a,b}: max_eff = 10 >= 10 -> runs parent scan and alerts */
+    query_count = 0;
+    assert(bishfpm_add_event(e, "g", 1000, ab, 2, NULL, NULL) == 1);
+    assert(query_count > 1);
+    bishfpm_free(e);
+  }
+
+  /* resident minimum-order root on active cooldown skips closure-only scan */
+  {
+    bishfpm_config_t cd = c;
+    cd.min_itemset_order = 2;
+    cd.max_itemset_order = 3;
+    cd.min_pattern_rate = 5.0;
+    cd.closure_ratio = 0.90;
+    cd.trigger_cooldown_ms = 60000;
+    d = exact_text_store;
+    d.capabilities |= BISHFPM_STORE_GENITOR_INHERITANCE;
+    d.query_text = counting_query;
+    bishfpm_t *e = bishfpm_create_with_store(&cd, NULL, &d, &raw, sizeof(raw));
+    assert(e != NULL);
+    for (int i = 0; i < 10; i++)
+      assert(bishfpm_add_event(e, "g", 1000, abc, 3, NULL, NULL) >= 0);
+    /* 1st {a,b}: inherits 10, suppressed by live {a,b,c} */
+    assert(bishfpm_add_event(e, "g", 1000, ab, 2, NULL, NULL) == 0);
+    /* 2nd {a,b}: clears closure (effective 12), alerts and enters cooldown */
+    assert(bishfpm_add_event(e, "g", 1000, ab, 2, NULL, NULL) == 1);
+    /* 3rd {a,b} during cooldown: skips parent scan (query_count == 1) and
+     * still counts suppression without mutating cooldown */
+    bishfpm_stats_t before, after;
+    bishfpm_get_stats(e, &before);
+    query_count = 0;
+    assert(bishfpm_add_event(e, "g", 1000, ab, 2, NULL, NULL) == 0);
+    assert(query_count == 1);
+    bishfpm_get_stats(e, &after);
+    assert(after.triggers_suppressed == before.triggers_suppressed + 1);
+    assert(after.cooldown_saturation == before.cooldown_saturation);
+    bishfpm_free(e);
+  }
+
+  /* reading a parent whose certified lower bound tightened since its last
+   * intersect upsert reconciles inherited support instead of double-counting */
+  {
+    bishfpm_config_t pc = c;
+    pc.max_itemset_order = 5;
+    pc.min_pattern_rate = 5.0;
+    pc.closure_ratio = 0.0;
+    parent_tighten_lower = 0.0;
+    d = exact_text_store;
+    d.capabilities |= BISHFPM_STORE_GENITOR_INHERITANCE;
+    d.query_text = parent_tighten_query;
+    bishfpm_t *e = bishfpm_create_with_store(&pc, NULL, &d, &raw, sizeof(raw));
+    assert(e != NULL);
+    const char *abcde[] = {"a", "b", "c", "d", "e"};
+    const char *abcdy[] = {"a", "b", "c", "d", "y"};
+    const char *abcx[] = {"a", "b", "c", "x"};
+    for (int i = 0; i < 10; i++)
+      assert(bishfpm_add_event(e, "g", 1000, abcde, 5, NULL, NULL) >= 0);
+    /* {a,b,c,d} is stored in intersect_index with last_store_lower=1 and
+     * inherited_lower=10 */
+    assert(bishfpm_add_event(e, "g", 1000, abcdy, 5, NULL, NULL) >= 0);
+    /* simulate parent {a,b,c,d} tightening to certified lower=11 on read */
+    parent_tighten_lower = 11.0;
+    genitor_cb_hits = 0;
+    assert(bishfpm_add_event(e, "g", 1000, abcx, 4, genitor_cb,
+                             (void *)"a\037b\037c") == 1);
+    /* child {a,b,c} must inherit reconciled 11.0 (+1 = 12.0), never 21.0+1 */
+    assert(genitor_cb_hits == 1 && fabs(genitor_cb_rate - 12.0) < 1e-6 &&
+           genitor_cb_frac <= 1.0 + 1e-9);
+    parent_tighten_lower = 0.0;
+    bishfpm_free(e);
+  }
+}
 int main(void) {
   evidence_policy();
+  genitor_plugin_contract();
   descriptors();
   budget_caps();
   for (int dynamic = 0; dynamic < 2; dynamic++) {

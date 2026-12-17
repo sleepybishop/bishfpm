@@ -227,10 +227,12 @@ static void subsumption_probe_equivalence(void) {
       for (uint64_t now = 990; now <= 1140; now += 10) {
         for (size_t candidate = 0; candidate < 4; candidate++) {
           for (unsigned rate = 0; rate < 20; rate++) {
-            bool scan = is_candidate_subsumed(&g, candidates[candidate], 3,
-                                              rate, now, 100, .85, 1, seed);
-            bool probes = is_candidate_subsumed(&g, candidates[candidate], 3,
-                                                rate, now, 100, .85, 2, seed);
+            bool scan =
+                is_candidate_subsumed(&g, NULL, 0, candidates[candidate], 3,
+                                      rate, now, 100, .85, 1, seed, 1000.0);
+            bool probes =
+                is_candidate_subsumed(&g, NULL, 0, candidates[candidate], 3,
+                                      rate, now, 100, .85, 2, seed, 1000.0);
             assert(scan == probes);
           }
         }
