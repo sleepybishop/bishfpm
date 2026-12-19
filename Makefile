@@ -13,6 +13,8 @@ CORE_OBJ = \
 	lib/itemset.o \
 	lib/topk.o \
 	lib/pairs.o \
+	lib/facet.o \
+	lib/intersect.o \
 	lib/store.o \
 	lib/store_plugin.o \
 	lib/heavykeeper.o \

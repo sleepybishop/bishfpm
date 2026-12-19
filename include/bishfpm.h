@@ -29,6 +29,13 @@ extern "C" {
 #define BISHFPM_DEFAULT_MAX_ITEMS_PER_GROUP 1024
 #define BISHFPM_DEFAULT_HASH_SEED 0
 
+typedef enum {
+  BISHFPM_SURGE_BURST = 0,    /* explicit burst mixture s_f >= b + q1*(1-b) */
+  BISHFPM_SURGE_SHARE = 1,    /* fast/slow share ratio within group */
+  BISHFPM_SURGE_VELOCITY = 2, /* debiased fast/slow item velocity ratio */
+  BISHFPM_SURGE_NONE = 3      /* disable surge gating (static thresholds) */
+} bishfpm_surge_mode_t;
+
 /* Configuration parameters. Floating-point fields must be finite.
  * Count thresholds and min_lift must be nonnegative; shares and
  * subsumption_ratio must be in [0, 1]. When min_pattern_rate is positive,

@@ -124,9 +124,11 @@ test ! -e "$stage/usr/include/state.h"
 test ! -e "$stage/usr/include/store.h"
 test ! -e "$stage/usr/include/store_plugin.h"
 test ! -e "$stage/usr/include/plugin_common.h"
+test ! -e "$stage/usr/include/facet.h"
+test ! -e "$stage/usr/include/intersect.h"
 if nm -D --defined-only "$stage/usr/lib/libbishfpm.so" | \
     awk '{print $3}' | \
-    grep -Eq '^(topk_add_result|topk_add_sized|topk_query_result|topk_new_budget|topk_max_bytes|topk_str_reserve_batch|rate_table_find|rate_table_new_budget|rate_table_prepare_result|arena_new_budget|bishfpm_arena_init|store_.*)$'; then
+    grep -Eq '^(topk_add_result|topk_add_sized|topk_query_result|topk_new_budget|topk_max_bytes|topk_str_reserve_batch|rate_table_find|rate_table_new_budget|rate_table_prepare_result|arena_new_budget|bishfpm_arena_init|store_.*|facet_.*|intersect_.*)$'; then
   printf 'Private helper exported from shared library\n' >&2
   exit 1
 fi
