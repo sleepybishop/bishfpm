@@ -71,7 +71,7 @@ int main(void) {
     bishfpm_topk_free(ties);
   }
 
-  unsigned char buffer[4096];
+  unsigned char buffer[32768];
   bishfpm_arena_t *arena = bishfpm_arena_new_buffer(buffer, sizeof(buffer));
   assert(arena);
   assert(bishfpm_arena_capacity(arena) == sizeof(buffer));

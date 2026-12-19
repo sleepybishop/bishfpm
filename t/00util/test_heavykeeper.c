@@ -271,21 +271,27 @@ static void nonresident_subset(int dynamic) {
   c.min_pattern_rate = 0;
   c.subsumption_ratio = .95;
   c.trigger_cooldown_ms = 20;
-  bishfpm_heavykeeper_options_t s = {10, 1, 12, .99};
+  c.intersection_capacity = 0;
+  bishfpm_heavykeeper_options_t s = {2, 1, 12, .99};
   bishfpm_t *e = create_with_options(d, &c, &s, sizeof(s), dynamic);
   assert(e);
   subsumption_alerts_t alerts = {e, 0, 0};
-  const char *first[] = {"a", "b", "c", "e", "f"};
-  const char *second[] = {"b", "c", "d", "e", "f"};
-  const char *third[] = {"a", "b", "c", "d", "e", "f"};
-  assert(bishfpm_add_event_weighted(e, "g", 0, first, 5, 1,
-                                    nonresident_subset_alert, &alerts) == 10);
+  const char *ab[] = {"a", "b"};
+  const char *evict1[] = {"c", "e"};
+  const char *evict2[] = {"e", "f"};
+  const char *abd[] = {"a", "b", "d"};
+  assert(bishfpm_add_event_weighted(e, "g", 0, ab, 2, 3,
+                                    nonresident_subset_alert, &alerts) == 1);
   assert(alerts.subset_alerts == 1);
-  assert(bishfpm_add_event_weighted(e, "g", 3, second, 5, 3,
-                                    nonresident_subset_alert, &alerts) == 5);
+  assert(bishfpm_add_event_weighted(e, "g", 1, evict1, 2, 4,
+                                    nonresident_subset_alert, &alerts) == 1);
+  assert(bishfpm_add_event_weighted(e, "g", 2, evict2, 2, 5,
+                                    nonresident_subset_alert, &alerts) == 1);
+  /* prune evict1 to open a heap slot while ab remains evicted in the sketch */
+  assert(bishfpm_prune(e, 3, 4.5) == 0);
   /* subset cooldown stays active after store eviction */
-  assert(bishfpm_add_event_weighted(e, "g", 4, third, 6, 2,
-                                    nonresident_subset_alert, &alerts) == 3);
+  assert(bishfpm_add_event_weighted(e, "g", 4, abd, 3, 2,
+                                    nonresident_subset_alert, &alerts) == 1);
   assert(alerts.subset_alerts == 1 && alerts.candidate_alerts == 1);
   bishfpm_free(e);
 }

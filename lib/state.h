@@ -47,8 +47,8 @@ typedef struct {
   double rate;
   double error;
   uint64_t last_time_ms;
+  size_t str_off;
   uint16_t length;
-  char pattern[BISHFPM_TOPK_MAX_STR];
 } bishfpm_heap_entry_t;
 
 /* slot map entry for O(1) heap position lookup */
@@ -70,6 +70,14 @@ struct bishfpm_topk {
   /* hash index for heap items */
   bishfpm_slot_entry_t *slot_map;
   size_t slot_map_cap;
+
+  /* compactable pattern string pool */
+  char *str_pool;
+  size_t str_cap;
+  size_t str_used;
+  size_t str_live;
+  size_t str_max_cap;
+  bishfpm_memory_budget_t *budget;
 
   uint64_t hash_seed;
   uint64_t max_time_ms;

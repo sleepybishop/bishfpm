@@ -39,12 +39,16 @@ static int update(bishfpm_group_t *g, unsigned id, uint64_t now,
                   bool *saturated) {
   return update_hashed(g, id, id, now, saturated);
 }
-static void release(bishfpm_group_t *g) { free(g->cooldowns); }
+static void release(bishfpm_group_t *g) {
+  free(g->cooldowns);
+  free(g->cooldown_str);
+}
 static void reuse_and_saturation(void) {
-  bishfpm_group_t g = group(COOLDOWN_GROWTH_LIMIT);
+  size_t limit = COOLDOWN_GROWTH_LIMIT;
+  bishfpm_group_t g = group(limit);
   bool saturated;
   rebuild_allocations = 0;
-  for (unsigned i = 0; i < COOLDOWN_GROWTH_LIMIT; i++)
+  for (unsigned i = 0; i < limit; i++)
     assert(!update(&g, i, 1000, &saturated) && !saturated);
   assert(rebuild_allocations == 0);
   for (unsigned i = 0; i < 100; i++)
@@ -53,7 +57,7 @@ static void reuse_and_saturation(void) {
   assert(rebuild_allocations == 0);
   assert(!update(&g, 5000, 1100, &saturated) && !saturated);
   assert(g.cooldown_count == 1 && rebuild_allocations == 0);
-  for (unsigned i = 0; i < COOLDOWN_GROWTH_LIMIT - 1; i++)
+  for (unsigned i = 0; i < limit - 1; i++)
     assert(!update(&g, i, 1100, &saturated) && !saturated);
   assert(!update(&g, 6000, 1200, &saturated) && !saturated);
   assert(g.cooldown_count == 1 && rebuild_allocations == 0);
@@ -61,23 +65,26 @@ static void reuse_and_saturation(void) {
   release(&g);
 }
 static void stale_expiry_hint(void) {
-  bishfpm_group_t g = group(COOLDOWN_GROWTH_LIMIT);
+  size_t limit = COOLDOWN_GROWTH_LIMIT;
+  unsigned fill = (unsigned)(limit * 3 / 4);
+  bishfpm_group_t g = group(limit);
   bool saturated;
   rebuild_allocations = 0;
-  for (unsigned i = 0; i < 3000; i++)
+  for (unsigned i = 0; i < fill; i++)
     assert(!update(&g, i, 0, &saturated));
-  for (unsigned i = 0; i < 3000; i++)
+  for (unsigned i = 0; i < fill; i++)
     assert(!update(&g, i, 100, &saturated));
-  assert(!update(&g, 4000, 100, &saturated));
-  assert(!update(&g, 4001, 100, &saturated));
-  assert(g.cooldown_count == 3002 && rebuild_allocations == 0);
+  assert(!update(&g, fill + 10, 100, &saturated));
+  assert(!update(&g, fill + 11, 100, &saturated));
+  assert(g.cooldown_count == fill + 2 && rebuild_allocations == 0);
   assert(g.cooldown_oldest_ms == 100);
   release(&g);
 }
 static void allocation_failure(void) {
-  bishfpm_group_t g = group(COOLDOWN_GROWTH_LIMIT);
+  size_t limit = COOLDOWN_GROWTH_LIMIT;
+  bishfpm_group_t g = group(limit);
   bool saturated;
-  for (unsigned i = 0; i < COOLDOWN_GROWTH_LIMIT; i++)
+  for (unsigned i = 0; i < limit; i++)
     assert(!update(&g, i, 1000, &saturated));
   void *active = g.cooldowns;
   fail_rebuild = 1;
@@ -102,10 +109,11 @@ static void allocation_failure(void) {
   release(&g);
 }
 static void fallback_hint_and_probe_chains(void) {
-  bishfpm_group_t g = group(COOLDOWN_GROWTH_LIMIT);
+  size_t limit = COOLDOWN_GROWTH_LIMIT;
+  bishfpm_group_t g = group(limit);
   bool saturated;
   uint64_t hash = 2 * g.cooldown_cap - 2;
-  for (unsigned i = 0; i < COOLDOWN_GROWTH_LIMIT; i++)
+  for (unsigned i = 0; i < limit; i++)
     assert(!update_hashed(&g, i, hash, i ? 1050 : 1000, &saturated));
   fail_rebuild = 1;
   assert(!update_hashed(&g, 5000, hash, 1100, &saturated));
@@ -113,7 +121,7 @@ static void fallback_hint_and_probe_chains(void) {
   size_t allocations = rebuild_allocations;
   assert(update_hashed(&g, 5001, hash, 1100, &saturated) && saturated);
   assert(rebuild_allocations == allocations);
-  for (unsigned i = 1; i < COOLDOWN_GROWTH_LIMIT; i++)
+  for (unsigned i = 1; i < limit; i++)
     assert(update_hashed(&g, i, hash, 1100, &saturated) && !saturated);
   assert(update_hashed(&g, 5000, hash, 1100, &saturated) && !saturated);
   fail_rebuild = 0;
@@ -124,6 +132,7 @@ static void prune_cooldowns(void) {
   bishfpm_config_t cfg;
   bishfpm_config_default(&cfg);
   cfg.item_rate_threshold = cfg.promotion_fraction = cfg.min_pattern_rate = 0;
+  cfg.surge_mode = BISHFPM_SURGE_NONE;
   cfg.trigger_cooldown_ms = 100;
   cfg.ewma_half_life_ms = 1000;
   bishfpm_t *e = bishfpm_create(&cfg);
@@ -157,21 +166,42 @@ static void identity_collisions(void) {
   assert(g.cooldown_count == 2);
   release(&g);
 }
-/* Numeric cooldown reservations fit many small groups, and reused buffers
- * remain included in the public payload accounting. */
+/* cooldown growth stays within the configured memory bound and accounts for
+ * both slot tables and string pool bytes */
 static void memory_accounting(void) {
   bishfpm_config_t cfg;
   bishfpm_config_default(&cfg);
   cfg.min_itemset_order = cfg.max_itemset_order = 2;
   cfg.item_rate_threshold = cfg.item_share_threshold = 0;
+  cfg.surge_mode = BISHFPM_SURGE_NONE;
   cfg.min_pattern_rate = 1;
   cfg.promotion_fraction = 0;
   cfg.trigger_cooldown_ms = 100;
-  cfg.max_groups = 256;
-  cfg.max_items_per_group = cfg.max_event_items = 16;
-  cfg.topk_k = 4;
+  cfg.max_groups = 16;
+  cfg.max_event_items = 16;
+  cfg.topk_k = 16;
   cfg.max_memory_bytes = 128U << 20;
-  assert(!bishfpm_create(&cfg));
+  bishfpm_t *e = bishfpm_create(&cfg);
+  assert(e);
+  const char *seed[] = {"a00", "b00"};
+  assert(bishfpm_add_event(e, "g", 1000, seed, 2, NULL, NULL) == 1);
+  bishfpm_group_t *g = find_group(e, "g", NULL);
+  size_t slots_before = g->cooldown_cap;
+  bishfpm_stats_t before, after;
+  bishfpm_get_stats(e, &before);
+  for (unsigned i = 1; i < 40; i++) {
+    char a[16], b[16];
+    snprintf(a, sizeof(a), "a%02u", i);
+    snprintf(b, sizeof(b), "b%02u", i);
+    const char *pair[] = {a, b};
+    assert(bishfpm_add_event(e, "g", 1000, pair, 2, NULL, NULL) == 1);
+  }
+  bishfpm_get_stats(e, &after);
+  assert(g->cooldown_cap > slots_before);
+  assert(after.memory_current_bytes > before.memory_current_bytes);
+  assert(after.memory_current_bytes <= after.memory_bound_bytes &&
+         after.memory_bound_bytes <= cfg.max_memory_bytes);
+  bishfpm_free(e);
 }
 static void subsumption_probe_equivalence(void) {
   const char *patterns[] = {"a\037b", "a\037c", "b\037c", "d\037e", "a\037bb"};
@@ -212,17 +242,18 @@ static void subsumption_probe_equivalence(void) {
 }
 
 static void full_stale_expiry_hint(void) {
-  bishfpm_group_t g = group(COOLDOWN_GROWTH_LIMIT);
+  size_t limit = COOLDOWN_GROWTH_LIMIT;
+  bishfpm_group_t g = group(limit);
   bool saturated;
-  for (unsigned i = 0; i < COOLDOWN_GROWTH_LIMIT; i++)
+  for (unsigned i = 0; i < limit; i++)
     assert(!update(&g, i, 1000, &saturated));
-  for (unsigned i = 0; i < COOLDOWN_GROWTH_LIMIT; i++)
+  for (unsigned i = 0; i < limit; i++)
     assert(!update(&g, i, 1100, &saturated));
   assert(g.cooldown_oldest_ms == 1000);
   size_t allocations = rebuild_allocations;
   assert(update(&g, 5000, 1100, &saturated) && saturated);
   assert(g.cooldown_oldest_ms == 1100);
-  assert(g.cooldown_count == COOLDOWN_GROWTH_LIMIT);
+  assert(g.cooldown_count == limit);
   assert(rebuild_allocations == allocations);
   assert(update(&g, 0, 1100, &saturated) && !saturated);
   release(&g);

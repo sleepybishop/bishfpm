@@ -42,7 +42,7 @@ int main(int argc, char **argv) {
   }
 
   int sensitive = argc == 3;
-  char line[4096];
+  char line[16384];
   int record_status = read_record(fp, line, sizeof(line));
   if (record_status > 0 && strcmp(line, "# bishfpm-profile: sensitive") == 0)
     sensitive = 1;
@@ -68,10 +68,11 @@ int main(int argc, char **argv) {
     cfg.min_lift = 1.10;
   }
   cfg.subsumption_ratio = 0.85;
+  cfg.closure_ratio = 0.90;
+  cfg.surge_mode = BISHFPM_SURGE_NONE;
   cfg.min_itemset_order = 2;
-  cfg.max_itemset_order = 4;
+  cfg.max_itemset_order = 128;
   cfg.topk_k = 1024;
-  cfg.max_items_per_group = 2048;
   cfg.max_groups = 32;
   cfg.trigger_cooldown_ms = 8000;
 
@@ -100,11 +101,11 @@ int main(int argc, char **argv) {
       continue;
     }
 
-    char *fields[34];
+    char *fields[130];
     size_t n_fields;
     double time_sec;
     uint64_t time_ms;
-    if (!split_tabs(line, fields, 34, &n_fields) || n_fields < 3 ||
+    if (!split_tabs(line, fields, 130, &n_fields) || n_fields < 3 ||
         !parse_seconds(fields[0], &time_sec, &time_ms)) {
       rejected++;
       continue;
@@ -116,7 +117,7 @@ int main(int argc, char **argv) {
       continue;
     }
 
-    const char *items[32];
+    const char *items[128];
     size_t n_items = 0;
     int is_burst_item = 0;
     for (size_t i = 2; i < n_fields; i++) {

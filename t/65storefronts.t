@@ -31,7 +31,7 @@ is_deeply [sort keys %groups], [qw(books_jp fashion_us florist_dk pantry_it toy_
     'all five storefront keys are present in the stream';
 
 my @tulip_times = $stdout =~
-    /\[\s*([0-9.]+)s\] 🚨 ALERT #\d+ \[Group: florist_dk\]\n\s+Pattern:\s+item=red_tulips, ship_country=DK\n/g;
+    /\[\s*([0-9.]+)s\] 🚨 ALERT #\d+ \[Group: florist_dk\]\n\s+Pattern:\s+(?:campaign=weekend, )?item=red_tulips, ship_country=DK\n/g;
 is scalar @tulip_times, 2, 'red tulips in Denmark alert in two waves';
 cmp_ok $tulip_times[0], '>=', 600, 'first tulip wave alerts at 10 minutes';
 cmp_ok $tulip_times[0], '<', 605, 'first tulip wave alerts promptly';

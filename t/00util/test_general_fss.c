@@ -25,7 +25,7 @@ static void stream_oracle(unsigned width, bool arena_backed) {
              i);
   topk_layout_t layout;
   assert(topk_layout_configured(7, 137, width, &layout));
-  unsigned char buffer[16384];
+  unsigned char buffer[65536];
   assert(layout.arena_bytes + 1 <= sizeof(buffer));
   bishfpm_arena_t *a =
       arena_backed ? bishfpm_arena_new_buffer(buffer + 1, layout.arena_bytes)
@@ -38,7 +38,7 @@ static void stream_oracle(unsigned width, bool arena_backed) {
   assert(t && bishfpm_topk_try_set_seed(t, 42));
   assert(bishfpm_topk_storage_bytes(t) == sizeof(*t) + layout.heap_bytes +
                                               layout.map_bytes +
-                                              layout.sketch_bytes);
+                                              layout.sketch_bytes + t->str_cap);
   long double exact[N] = {0};
   uint64_t watermark = 0;
   unsigned rng = 71;
@@ -180,6 +180,8 @@ static void engine_oracle(void) {
     bishfpm_config_default(&c);
     c.max_groups = 1;
     c.item_rate_threshold = c.item_share_threshold = c.promotion_fraction = 0;
+    c.surge_mode = BISHFPM_SURGE_NONE;
+    c.intersection_capacity = 0;
     c.min_pattern_rate = 2;
     c.ewma_half_life_ms = 137;
     c.topk_k = 11;
@@ -209,7 +211,7 @@ static void engine_oracle(void) {
       uint64_t now = n && timestamp > watermark ? timestamp : watermark;
       for (unsigned mask = 0; mask < 256; mask++) {
         o.exact[mask] *= exp2l(-(long double)(now - watermark) / 137);
-        if ((event & mask) == mask && order(mask) >= 2 && order(mask) <= 3 && n)
+        if (mask == event && order(mask) >= 2 && n)
           o.exact[mask] +=
               weight * exp2l(-(long double)(now - timestamp) / 137);
       }
@@ -220,7 +222,7 @@ static void engine_oracle(void) {
       if (step % 89 == 0)
         bishfpm_prune(o.engine, watermark, .1);
       for (unsigned mask = 0; mask < 256; mask++) {
-        if (order(mask) < 2 || order(mask) > 3)
+        if (order(mask) < 2)
           continue;
         char key[32];
         pattern(mask, key);

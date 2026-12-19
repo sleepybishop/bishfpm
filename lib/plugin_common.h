@@ -106,12 +106,26 @@ typedef struct {
 #endif
 typedef const char *plugin_key_t;
 typedef PLUGIN_SLOT_T plugin_slot_t;
+#ifdef PLUGIN_STR_POOL
+static inline void copy_entry(PLUGIN_ENTRY_T *dst, const PLUGIN_ENTRY_T *src) {
+  *dst = *src;
+}
+static inline uint64_t entry_hash(const PLUGIN_ENTRY_T *e) { return e->hash; }
+static inline bool entry_matches(const PLUGIN_STORE_T *s,
+                                 const PLUGIN_ENTRY_T *e, plugin_key_t key,
+                                 size_t length) {
+  return e->length == length &&
+         memcmp(s->str_pool + e->str_off, key, length) == 0;
+}
+#else
 static inline void copy_entry(PLUGIN_ENTRY_T *dst, const PLUGIN_ENTRY_T *src) {
   memcpy(dst, src, offsetof(PLUGIN_ENTRY_T, pattern) + src->length + 1);
 }
 static inline uint64_t entry_hash(const PLUGIN_ENTRY_T *e) { return e->hash; }
-static inline bool entry_matches(const PLUGIN_ENTRY_T *e, plugin_key_t key,
+static inline bool entry_matches(const PLUGIN_STORE_T *s,
+                                 const PLUGIN_ENTRY_T *e, plugin_key_t key,
                                  size_t length) {
+  (void)s;
   return e->length == length && memcmp(e->pattern, key, length) == 0;
 }
 static inline void entry_identity(PLUGIN_ENTRY_T *e, plugin_key_t key,
@@ -121,6 +135,7 @@ static inline void entry_identity(PLUGIN_ENTRY_T *e, plugin_key_t key,
   e->length = (uint16_t)length;
   e->hash = hash;
 }
+#endif
 static inline bool slot_occupied(const plugin_slot_t *s) { return s->occupied; }
 static inline uint32_t slot_index(const plugin_slot_t *s) {
   return s->heap_idx;
@@ -142,7 +157,7 @@ static int slot_map_find(const PLUGIN_STORE_T *s, plugin_key_t key,
     if (s->slot_map[slot].hash != hash)
       continue;
     uint32_t index = slot_index(&s->slot_map[slot]);
-    if (entry_matches(&s->heap[index], key, length)) {
+    if (entry_matches(s, &s->heap[index], key, length)) {
       if (out_idx)
         *out_idx = index;
       return 1;

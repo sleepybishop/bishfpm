@@ -77,7 +77,7 @@ static inline void memory_free(bishfpm_memory_budget_t *b, void *p,
 #define memory_strdup(b, s) ((b) ? budget_strdup((b), (s)) : strdup((s)))
 
 typedef struct {
-  size_t slot_cap, heap_bytes, map_bytes, sketch_bytes, arena_bytes;
+  size_t slot_cap, heap_bytes, map_bytes, sketch_bytes, str_bytes, arena_bytes;
 } topk_layout_t;
 
 /* Include worst-case alignment padding for the store, arrays, and optional
@@ -92,10 +92,12 @@ static inline bool topk_layout_configured(uint32_t k, double half_life_ms,
       !size_mul(k, sizeof(bishfpm_heap_entry_t), &layout->heap_bytes) ||
       !size_mul(layout->slot_cap, sizeof(bishfpm_slot_entry_t),
                 &layout->map_bytes) ||
+      !size_mul(k, BISHFPM_TOPK_MAX_STR, &layout->str_bytes) ||
       !size_add(sizeof(bishfpm_topk_t), layout->heap_bytes, &bytes) ||
       !size_add(bytes, layout->map_bytes, &bytes) ||
       !size_mul(width, sizeof(bishfpm_sketch_cell_t), &layout->sketch_bytes) ||
       !size_add(bytes, layout->sketch_bytes, &bytes) ||
+      !size_add(bytes, layout->str_bytes, &bytes) ||
       !size_add(bytes,
                 _Alignof(bishfpm_topk_t) - 1 + _Alignof(bishfpm_heap_entry_t) -
                     1 + _Alignof(bishfpm_slot_entry_t) - 1 +
@@ -130,6 +132,15 @@ BISHFPM_PRIVATE bishfpm_arena_t *arena_new_budget(size_t,
                                                   bishfpm_memory_budget_t *);
 BISHFPM_PRIVATE bishfpm_rate_table_t *
 rate_table_new_budget(size_t, size_t, uint64_t, bishfpm_memory_budget_t *);
+BISHFPM_PRIVATE size_t topk_max_bytes(uint32_t, double, uint32_t);
+BISHFPM_PRIVATE bishfpm_topk_t *topk_new_budget(uint32_t, double, uint32_t,
+                                                uint64_t,
+                                                bishfpm_memory_budget_t *);
+BISHFPM_PRIVATE size_t topk_reserve_scratch_bytes(uint32_t, size_t);
+BISHFPM_PRIVATE bool topk_str_reserve_batch(bishfpm_topk_t *,
+                                            const char *const *, const size_t *,
+                                            const uint64_t *, size_t, double,
+                                            uint64_t, void *, size_t);
 BISHFPM_PRIVATE topk_result_t topk_query_result(const bishfpm_topk_t *,
                                                 const char *, uint64_t);
 BISHFPM_PRIVATE topk_result_t topk_add_result(bishfpm_topk_t *, const char *,

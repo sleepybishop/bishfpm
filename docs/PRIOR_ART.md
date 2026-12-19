@@ -1,51 +1,59 @@
 # Prior art
 
-The current implementation combines marginal admission gates, exponential time
-decay, partition-relative concentration thresholds and decayed weighted
-SpaceSaving or experimental Filtered SpaceSaving summaries of encoded itemsets
-or numeric pairs. A threshold store is also available for numeric pairs.
+`bishfpm` combines per-facet Filtered Space-Saving summaries, dual-EWMA (fast/slow)
+surge gating, direct wide-itemset coalescing, CICLAD-inspired bounded
+closed-intersection recovery, exponential time decay, and decayed weighted
+heavy-hitter pattern stores (`Space-Saving`, `Filtered Space-Saving`,
+`HeavyKeeper`, `Unbiased Space-Saving`, and `WavingSketch`).
 
-A transaction with M items has $2^M - 1$ possible nonempty subsets. Candidate
-generation determines which combinations reach the counters; heavy-hitter stores
-then count the encoded itemset keys. Singleton gating omits earlier pattern history, while the configured maximum
-itemset order limits the combinations considered.
+A wide event with $M$ items has $2^M - 1$ nonempty subsets. Rather than
+enumerating combinatorial subsets, Stage 1 gates individual items through
+per-facet FSS summaries (fast count, group share, and fast-vs-slow surge) and
+coalesces the elevated items directly into one candidate pattern $E$ (up to 128
+items). Stage 2 intersects $E$ against resident patterns $R$ via a bounded
+inverted-bitset shadow index to recover overlapping sub-patterns $E \cap R$ and
+suppresses redundant sub-patterns via closure ratio before notifying the caller.
 
 ## Ancestry
 
 | Source | Inherited mechanism | Bishfpm adaptation and limits |
 | --- | --- | --- |
-| Metwally, Agrawal and El Abbadi, SpaceSaving [4] | Minimum-counter replacement with inherited admission error | Weighted string itemsets or numeric pairs, elapsed-time decay, and pruning that preserves omitted-history bounds. Intervals cover evaluated candidates; gates censor history and true top-k ranking is not guaranteed. |
-| Homem and Carvalho, Filtered SpaceSaving [14]; the [`topk` 0.7.0 reference implementation](https://docs.rs/topk/0.7.0/src/topk/topk/mod.rs.html) | Bucket history filters misses before minimum-counter replacement | String itemsets or numeric pairs, decayed bucket bounds, weighted/late updates, and history-preserving pruning. Bounds cover evaluated candidates; disable both marginal gates for full transaction history. |
+| Metwally, Agrawal and El Abbadi, SpaceSaving [4] | Minimum-counter replacement with inherited admission error | Weighted string itemsets, elapsed-time decay, compactable string pools, and pruning that preserves omitted-history bounds. Intervals cover evaluated candidates; Stage 1 gates censor pre-elevation history and true top-k ranking is not guaranteed. |
+| Homem and Carvalho, Filtered SpaceSaving [14]; the [`topk` 0.7.0 reference implementation](https://docs.rs/topk/0.7.0/src/topk/topk/mod.rs.html) | Bucket history filters misses before minimum-counter replacement | Used both as per-facet Stage 1 summaries (with dual fast/slow EWMA counters) and as the experimental Stage 2 pattern store (`BISHFPM_STORE_FSS`), with decayed bucket bounds, weighted/late updates, and history-preserving pruning. |
+| Martin et al., CICLAD [18] | Maintaining closed itemsets over streams by intersecting incoming transactions against resident closed sets | Adapted into a bounded shadow inverted-bitset index (`intersection_capacity`, `max_intersections_per_event`) over resident Stage 2 patterns, paired with closure suppression (`closure_ratio`). Bounded capacity and per-event intersection caps make recovery approximate rather than exact closed-lattice maintenance. |
 | Gong et al., HeavyKeeper [15] | Fingerprint sketch with exponential-decay collision trials and min-heap tracking | Experimental EWMA-decayed text plugin (`bishfpm_heavykeeper_store`) with geometric skips for integer weights, single Bernoulli trial for fractional remainders, and uncertified heuristic estimates. |
-| Ting, Unbiased Space-Saving [16] | Streamline replacement retaining incoming key with probability $w / (c_{\min} + w)$ | Experimental weighted EWMA text and pair plugins (`bishfpm_uss_store`, `bishfpm_uss_pair_store`) with separate matching-update admission evidence for alerting. |
+| Ting, Unbiased Space-Saving [16] | Streamline replacement retaining incoming key with probability $w / (c_{\min} + w)$ | Experimental weighted EWMA text plugin (`bishfpm_uss_store`) with separate matching-update admission evidence for alerting. |
 | Li et al., WavingSketch [17] | Bucket-local heavy cells coupled with a signed Count-Sketch wave counter | Experimental weighted EWMA text plugin (`bishfpm_wavingsketch_store`) with independent per-cell evidence timestamps for alerting. |
 
 ## Related work
 
 The following works provide context for decay, transactional mining, relative
-concentration and explanations.
+concentration, and burst detection.
 
-- **Stream Frequency & Transactional Summaries**: Manku and Motwani [1] introduced
-  Lossy Counting for approximate frequency over data streams, including an extension
-  for transactional itemsets where buckets act as pruning/accounting intervals rather
-  than generic bounded sliding windows. Giannella et al. (FP-Stream) [2] explored
-  multiple time granularities for pattern history. Chi et al. (Moment) [3] tracked
-  closed frequent itemsets over a sliding window.
+- **Stream Frequency & Transactional Summaries**: Manku and Motwani [1]
+  introduced Lossy Counting for approximate frequency over data streams,
+  including an extension for transactional itemsets where buckets act as
+  pruning/accounting intervals rather than generic bounded sliding windows.
+  Giannella et al. (FP-Stream) [2] explored multiple time granularities for
+  pattern history. Chi et al. (Moment) [3] and Martin et al. (CICLAD) [18]
+  tracked closed frequent itemsets over sliding windows.
 - **Top-K and Recent Itemsets**: Wong and Fu [5] investigated bounded top-k
   frequent itemset tracking in data streams. Lim and Kang (TwMinSwap-Is) [6]
   proposed time-weighted recent itemset mining; their transaction-time model
   differs from bishfpm's elapsed-time clock.
 - **Time Decay & Conditional Concentration**: Cormode et al. (Forward Decay) [7]
-  formulated decayed streaming statistics and relative mass thresholds. Mirylenka et al. [8]
-  developed conditional heavy hitters to detect items whose frequencies are high relative
-  to a parent partition. Bailis et al. (MacroBase) [9] demonstrated streaming marginal
-  filtering and combination explanation.
+  formulated decayed streaming statistics and relative mass thresholds.
+  Mirylenka et al. [8] developed conditional heavy hitters to detect items whose
+  frequencies are high relative to a parent partition. Bailis et al.
+  (MacroBase) [9] demonstrated streaming marginal filtering and combination
+  explanation.
 - **Sketched Counters & Bursts**: Yang et al. (HeavyGuardian) [10] introduced a
-  summary that separates frequent and infrequent items, protecting frequent-item
-  counters through probabilistic decay on collisions. Kleinberg [11] and
-  Zhong / Miao et al. (BurstSketch) [12, 13] focused on inferring burst structures
-  and change detection, which differs fundamentally from continuous concentrated
-  support.
+  summary that separates frequent and infrequent items, protecting
+  frequent-item counters through probabilistic decay on collisions. Kleinberg
+  [11] and Zhong / Miao et al. (BurstSketch) [12, 13] focused on inferring burst
+  structures and change detection; bishfpm adapts the fast-vs-slow baseline idea
+  directly into its Stage 1 item surge gate while preserving continuous
+  concentrated support in Stage 2.
 
 ---
 
@@ -84,3 +92,5 @@ concentration and explanations.
 [16] D. Ting. Data Sketches for Disaggregated Subset Sum and Frequent Item Estimation. In *Proceedings of the 2018 International Conference on Management of Data (SIGMOD)*, pages 1129–1140, 2018. [https://doi.org/10.1145/3183713.3183759](https://doi.org/10.1145/3183713.3183759)
 
 [17] J. Li, Z. Li, Y. Xu, S. Jiang, T. Yang, B. Cui, Y. Dai, and G. Zhang. WavingSketch: An Unbiased and Generic Sketch for Finding Top-k Items in Data Streams. In *Proceedings of the 26th ACM SIGKDD International Conference on Knowledge Discovery & Data Mining*, pages 1574–1584, 2020. [https://doi.org/10.1145/3394486.3403208](https://doi.org/10.1145/3394486.3403208)
+
+[18] T. Martin, G. Francoeur, and P. Valtchev. CICLAD: A Fast and Memory-Efficient Closed Itemset Miner for Streams. In *Proceedings of the 26th ACM SIGKDD International Conference on Knowledge Discovery & Data Mining (KDD)*, pages 1810–1818, 2020. [https://doi.org/10.1145/3394486.3403232](https://doi.org/10.1145/3394486.3403232)

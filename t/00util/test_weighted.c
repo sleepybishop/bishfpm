@@ -18,6 +18,7 @@ int main(void) {
   bishfpm_config_default(&cfg);
   cfg.ewma_half_life_ms = 4000.0;
   cfg.item_rate_threshold = 5.0;
+  cfg.surge_mode = BISHFPM_SURGE_NONE;
   cfg.min_pattern_rate = 5.0;
   cfg.promotion_fraction = 0.20;
 

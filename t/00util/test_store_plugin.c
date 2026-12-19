@@ -9,6 +9,7 @@ static bishfpm_config_t config(void) {
   bishfpm_config_t c = mining();
   c.max_itemset_order = 2;
   c.min_pattern_rate = 0;
+  c.intersection_capacity = 0;
   return c;
 }
 static bishfpm_t *create(bishfpm_config_t *c, int dynamic, unsigned capacity) {
@@ -51,13 +52,13 @@ static void failures(int dynamic) {
     accounting(e);
     bishfpm_free(e);
   }
-  assert(constructor_failures >= 8);
-  for (long fault = 0; fault < 20; fault++) {
+  assert(constructor_failures >= 9);
+  for (long fault = 0; fault < 24; fault++) {
     bishfpm_t *e = create(&c, dynamic, 16);
     assert(e);
     calls = 0;
     fail_at = fault;
-    int result = bishfpm_add_event(e, "g", 1000, abc, 3, NULL, NULL);
+    int result = bishfpm_add_event(e, "g", 1000, ab, 2, NULL, NULL);
     fail_at = -1;
     if (result < 0) {
       event_failures++;
@@ -65,21 +66,17 @@ static void failures(int dynamic) {
       bishfpm_stats_t s;
       bishfpm_get_stats(e, &s);
       assert(s.active_groups == 0);
-      assert(bishfpm_add_event(e, "g", 0, abc, 3, NULL, NULL) == 3);
-      for (unsigned i = 0; i < 3; i++)
-        check_count(e, patterns[i], 0, 1);
+      assert(bishfpm_add_event(e, "g", 0, ab, 2, NULL, NULL) == 1);
+      check_count(e, patterns[0], 0, 1);
     } else {
       assert(result >= 0);
-      for (unsigned i = 0; i < 3; i++)
-        check_count(e, patterns[i], 1000, 1);
+      check_count(e, patterns[0], 1000, 1);
     }
     accounting(e);
     bishfpm_free(e);
   }
   assert(event_failures >= 9);
-  /* existing group: prepare succeeds, then marginal limit forces cancellation
-   */
-  c.max_items_per_group = 2;
+  /* existing group: prepare succeeds, then preflight cancels */
   bishfpm_t *e = create(&c, dynamic, 16);
   assert(e);
   assert(bishfpm_add_event(e, "g", 0, ab, 2, NULL, NULL) == 1);
@@ -115,6 +112,7 @@ static void capacity_and_empty(int dynamic) {
   accounting(e);
   bishfpm_free(e);
   /* gate-empty event still commits and finishes its token */
+  c.max_itemset_order = 3;
   e = create(&c, dynamic, 4);
   assert(e);
   assert(bishfpm_add_event(e, "g", 2000000, ab, 2, NULL, NULL) == 1);
@@ -130,6 +128,92 @@ static void capacity_and_empty(int dynamic) {
   assert(bishfpm_get_store_snapshot(e, "g", sizeof(snap), &snap));
   assert(!snap.resident_patterns && snap.diagnostic[0] == 1 &&
          snap.diagnostic[2] == 1 && snap.diagnostic[3] == 1);
+  bishfpm_free(e);
+  /* full store containing raw {a,b,c} accepts repeats of resident {a,b,c},
+   * but rejects when stage-1 filtering reduces it to absent subset {a,b} */
+  c = config();
+  c.min_itemset_order = 2;
+  c.max_itemset_order = 3;
+  c.item_rate_threshold = 5;
+  e = create(&c, dynamic, 1);
+  assert(e);
+  assert(bishfpm_add_event_weighted(e, "g", 0, abc, 3, 5, NULL, NULL) == 1);
+  /* repeat of resident 3-item pattern must succeed at capacity 1 */
+  assert(bishfpm_add_event_weighted(e, "g", 0, abc, 3, 1, NULL, NULL) == 1);
+  check_count(e, "a\037b\037c", 0, 6);
+  const char *only_a[] = {"a"}, *only_b[] = {"b"};
+  assert(bishfpm_add_event_weighted(e, "g", 1000, only_a, 1, 10, NULL, NULL) ==
+         0);
+  assert(bishfpm_add_event_weighted(e, "g", 1000, only_b, 1, 10, NULL, NULL) ==
+         0);
+  assert(bishfpm_add_event(e, "g", 1000, abc, 3, NULL, NULL) == -1);
+  check_count(e, "a\037b\037c", 1000, 3);
+  check_count(e, "a\037b", 1000, 0);
+  accounting(e);
+  bishfpm_free(e);
+
+  /* full capacity=2 store with intersections enabled accepts repeats when both
+   * E and E ∩ R are already resident, and rejects absent patterns */
+  c = config();
+  c.min_itemset_order = 2;
+  c.max_itemset_order = 3;
+  c.intersection_capacity = 8;
+  c.max_intersections_per_event = 4;
+  c.closure_ratio = 0;
+  e = create(&c, dynamic, 2);
+  assert(e);
+  assert(bishfpm_add_event(e, "g", 0, abc, 3, NULL, NULL) == 1);
+  assert(bishfpm_add_event(e, "g", 0, ab, 2, NULL, NULL) == 1);
+  assert(bishfpm_add_event(e, "g", 0, abc, 3, NULL, NULL) == 2);
+  check_count(e, "a\037b\037c", 0, 2);
+  check_count(e, "a\037b", 0, 2);
+  const char *abd[] = {"a", "b", "d"};
+  assert(bishfpm_add_event(e, "g", 0, abd, 3, NULL, NULL) == -1);
+  check_count(e, "a\037b\037c", 0, 2);
+  check_count(e, "a\037b", 0, 2);
+  accounting(e);
+  bishfpm_free(e);
+
+  /* when max_intersections=1 selects a higher-ranked resident intersection
+   * (a,b) over an absent lower-ranked one (a,d), exact_store reserves only
+   * the single slot needed for the new root pattern */
+  c = config();
+  c.min_itemset_order = 2;
+  c.max_itemset_order = 4;
+  c.intersection_capacity = 8;
+  c.max_intersections_per_event = 1;
+  c.closure_ratio = 0;
+  e = create(&c, dynamic, 4);
+  assert(e);
+  const char *ade[] = {"a", "d", "e"};
+  const char *abdf[] = {"a", "b", "d", "f"};
+  assert(bishfpm_add_event_weighted(e, "g", 0, abc, 3, 10, NULL, NULL) == 1);
+  assert(bishfpm_add_event_weighted(e, "g", 0, ade, 3, 1, NULL, NULL) == 1);
+  assert(bishfpm_add_event_weighted(e, "g", 0, ab, 2, 10, NULL, NULL) == 1);
+  /* 3/4 slots used; host selects resident a\037b (rate 10 > 1), so abdf fits */
+  assert(bishfpm_add_event(e, "g", 0, abdf, 4, NULL, NULL) == 2);
+  check_count(e, "a\037b\037d\037f", 0, 1);
+  check_count(e, "a\037b", 0, 11);
+  check_count(e, "a\037d", 0, 0);
+  accounting(e);
+  bishfpm_free(e);
+
+  /* even when resident count > intersection_capacity, exact_store plans from
+   * the host-selected candidate list without over- or under-reserving */
+  c = config();
+  c.min_itemset_order = 2;
+  c.max_itemset_order = 4;
+  c.intersection_capacity = 2;
+  c.max_intersections_per_event = 1;
+  c.closure_ratio = 0;
+  e = create(&c, dynamic, 4);
+  assert(e);
+  assert(bishfpm_add_event_weighted(e, "g", 0, abc, 3, 10, NULL, NULL) == 1);
+  assert(bishfpm_add_event_weighted(e, "g", 0, ab, 2, 10, NULL, NULL) == 1);
+  assert(bishfpm_add_event_weighted(e, "g", 0, ade, 3, 1, NULL, NULL) == 1);
+  assert(bishfpm_add_event(e, "g", 0, abdf, 4, NULL, NULL) == 2);
+  check_count(e, "a\037b\037d\037f", 0, 1);
+  accounting(e);
   bishfpm_free(e);
 }
 static void underflow_decay(int dynamic) {
@@ -176,12 +260,12 @@ static bishfpm_store_count_t uncertified(void *state, const char *key, size_t n,
 static void budget_caps(void) {
   bishfpm_config_t c = config();
   unsigned denied = 0, accepted = 0;
-  for (size_t limit = 8192; limit <= 262144; limit += 512) {
+  for (size_t limit = 8192; limit <= (2U << 20); limit += 16384) {
     c.max_memory_bytes = limit;
     bishfpm_t *e = create(&c, 1, 16);
     if (!e)
       continue;
-    int result = bishfpm_add_event(e, "g", 0, abc, 3, NULL, NULL);
+    int result = bishfpm_add_event(e, "g", 0, ab, 2, NULL, NULL);
     if (result < 0) {
       denied++;
       assert(bishfpm_group_rate(e, "g", 0) == 0);
@@ -190,7 +274,7 @@ static void budget_caps(void) {
       assert(s.active_groups == 0);
     } else {
       accepted++;
-      assert(result == 3);
+      assert(result == 1);
       /* maintenance must remain possible when replacement allocation is denied
        */
       assert(bishfpm_prune(e, 1000000, 1) == 1);
@@ -249,6 +333,9 @@ static void descriptors(void) {
   } short_d = {BISHFPM_STORE_ABI_V2, sizeof(short_d)};
   assert(!bishfpm_create_with_store(
       &c, &o, (const bishfpm_store_descriptor_t *)&short_d, &raw, sizeof(raw)));
+  bishfpm_store_descriptor_t v1_old = exact_text_store;
+  v1_old.abi_version = 1U;
+  assert(!bishfpm_create_with_store(&c, &o, &v1_old, &raw, sizeof(raw)));
   o.struct_size = 8;
   assert(
       !bishfpm_create_with_store(&c, &o, &exact_text_store, &raw, sizeof(raw)));
@@ -273,6 +360,19 @@ static void descriptors(void) {
   assert(invalid_bounds);
   assert(bishfpm_add_event(invalid_bounds, "g", 0, ab, 2, NULL, NULL) == 0);
   bishfpm_free(invalid_bounds);
+  /* mandatory v2 prefix is valid */
+  union {
+    max_align_t align;
+    unsigned char data[BISHFPM_STORE_DESCRIPTOR_V2_SIZE];
+  } prefix;
+  bishfpm_store_descriptor_t short_valid = exact_text_store;
+  short_valid.struct_size = sizeof(prefix.data);
+  memcpy(prefix.data, &short_valid, sizeof(prefix.data));
+  bishfpm_t *prefix_engine = bishfpm_create_with_store(
+      &c, &o, (const bishfpm_store_descriptor_t *)prefix.data, &raw,
+      sizeof(raw));
+  assert(prefix_engine);
+  bishfpm_free(prefix_engine);
   struct {
     bishfpm_store_descriptor_t d;
     uint64_t tail;
@@ -343,7 +443,7 @@ static void oracle_callback(const char *group, const bishfpm_trigger_t *t,
 }
 static void oracle_test(int dynamic) {
   bishfpm_config_t c = config();
-  c.max_itemset_order = 3;
+  c.max_itemset_order = 6;
   memset(&oracle, 0, sizeof(oracle));
   oracle.engine = create(&c, dynamic, 64);
   assert(oracle.engine);
@@ -367,20 +467,7 @@ static void oracle_test(int dynamic) {
     oracle.weight =
         (1 + e % 13) * exp2l(-(long double)(oracle.now - stamp) / 1000);
     oracle.count = oracle.next = 0;
-    for (unsigned i = 0; i < 6; i++)
-      for (unsigned j = i + 1; j < 6; j++) {
-        unsigned mask = (1U << i) | (1U << j);
-        if ((event_mask & mask) == mask)
-          oracle.candidates[oracle.count++] = mask;
-      }
-    if (c.max_itemset_order == 3)
-      for (unsigned i = 0; i < 6; i++)
-        for (unsigned j = i + 1; j < 6; j++)
-          for (unsigned k = j + 1; k < 6; k++) {
-            unsigned mask = (1U << i) | (1U << j) | (1U << k);
-            if ((event_mask & mask) == mask)
-              oracle.candidates[oracle.count++] = mask;
-          }
+    oracle.candidates[oracle.count++] = event_mask;
     assert(bishfpm_add_event_weighted(oracle.engine, "g", stamp, items, count,
                                       1 + e % 13, oracle_callback,
                                       NULL) == (int)oracle.count);
@@ -454,7 +541,8 @@ static void evidence_policy(void) {
   bishfpm_t *subset_engine =
       bishfpm_create_with_store(&c, NULL, &d, &raw, sizeof(raw));
   assert(subset_engine);
-  assert(bishfpm_add_event(subset_engine, "g", 0, abc, 3, NULL, NULL) == 4);
+  assert(bishfpm_add_event(subset_engine, "g", 0, ab, 2, NULL, NULL) == 1);
+  assert(bishfpm_add_event(subset_engine, "g", 0, abc, 3, NULL, NULL) == 1);
   bishfpm_free(subset_engine);
   subset_evidence = false;
   c = config();

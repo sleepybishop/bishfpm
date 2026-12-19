@@ -40,6 +40,7 @@ static void run(int m, int elevated, int n) {
     bishfpm_config_t c;
     bishfpm_config_default(&c);
     c.item_rate_threshold = elevated ? 1.0 : 1e100;
+    c.surge_mode = BISHFPM_SURGE_NONE;
     c.min_pattern_rate = 1e100;
 
     bishfpm_t *e = bishfpm_create(&c);

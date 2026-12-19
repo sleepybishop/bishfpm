@@ -1,5 +1,7 @@
 #include "bishfpm.h"
+#include "facet.h"
 #include "internal.h"
+#include "intersect.h"
 #include "store_plugin.h"
 #include <math.h>
 #include <stdio.h>
@@ -7,16 +9,25 @@
 #include <string.h>
 
 #define INITIAL_GROUP_CAPACITY 64
-#define INITIAL_MARGINAL_CAPACITY 64
-#define COOLDOWN_GROWTH_LIMIT 4096
+#define COOLDOWN_GROWTH_LIMIT 2048
+#define COOLDOWN_STR_INIT 4096U
 
-/* Sorted unique metadata is compacted with the elevated key workspace. */
+static size_t cooldown_str_limit(size_t cooldown_cap) {
+  size_t cap = cooldown_cap > COOLDOWN_GROWTH_LIMIT ? cooldown_cap
+                                                    : COOLDOWN_GROWTH_LIMIT;
+  size_t limit = cap * 128U;
+  if (limit < 65536U)
+    limit = 65536U;
+  return next_pow2(limit);
+}
+
+/* sorted unique metadata is compacted with the elevated key workspace */
 typedef struct {
   const char *key;
   size_t length;
   uint64_t hash;
   double marginal;
-  bishfpm_rate_entry_t *entry;
+  bool elevated;
 } prepared_item_t;
 
 typedef struct {
@@ -24,19 +35,33 @@ typedef struct {
   const char **keys; /* unique keys during reservation, sorted elevated keys
                         after commit */
   size_t *lengths;
+  uint64_t *hashes;
+  facet_undo_t *facet_undo;
+  wide_candidate_t *candidates;
+  size_t candidate_cap;
+  void *topk_scratch;
+  size_t topk_scratch_bytes;
+  bishfpm_trigger_t *trigger_buf;
   size_t count;
 } prepared_event_t;
 
-static size_t workspace_bytes(size_t count) {
-  return count *
-         (sizeof(prepared_item_t) + sizeof(const char *) + sizeof(size_t));
+static size_t workspace_bytes(const bishfpm_config_t *c, bool has_extension) {
+  size_t cand_cap = 1U + (size_t)c->max_intersections_per_event;
+  size_t scratch =
+      has_extension ? 0 : topk_reserve_scratch_bytes(c->topk_k, cand_cap);
+  return c->max_event_items *
+             (sizeof(prepared_item_t) + sizeof(const char *) + sizeof(size_t) +
+              sizeof(uint64_t) + sizeof(facet_undo_t)) +
+         sizeof(bishfpm_trigger_t) + cand_cap * sizeof(wide_candidate_t) +
+         scratch;
 }
 
 typedef struct {
   uint64_t hash;
   uint64_t last_trigger_ms;
   uint32_t item_count;
-  char pattern[BISHFPM_MAX_PATTERN_LEN];
+  uint32_t str_off;
+  uint16_t str_len;
 } bishfpm_cooldown_entry_t;
 
 /* internal group representation */
@@ -45,15 +70,28 @@ typedef struct {
   bishfpm_memory_budget_t *budget;
   uint64_t hash;
   bishfpm_rate_t group_rate;
-  bishfpm_rate_table_t *item_rates;
+  bishfpm_rate_t group_slow_rate;
+  uint64_t first_time_ms;
+  bool first_time_set;
+  facet_table_t *facets;
+  intersect_index_t *intersect;
   store_t store;
   bishfpm_cooldown_entry_t *cooldowns;
   size_t cooldown_cap, cooldown_count;
+  char *cooldown_str;
+  size_t cooldown_str_cap, cooldown_str_used;
   /* lower bound on the oldest trigger; refreshed during maintenance */
   uint64_t cooldown_oldest_ms;
   uint64_t max_time_ms;
   bishfpm_pattern_pressure_t pressure;
 } bishfpm_group_t;
+
+static bool cooldown_matches(const bishfpm_group_t *grp,
+                             const bishfpm_cooldown_entry_t *entry,
+                             const char *pattern) {
+  return grp->cooldown_str &&
+         strcmp(grp->cooldown_str + entry->str_off, pattern) == 0;
+}
 
 typedef enum {
   REJECT_INVALID,
@@ -62,7 +100,6 @@ typedef enum {
   REJECT_PATTERN_LENGTH,
   REJECT_CANDIDATES,
   REJECT_GROUPS,
-  REJECT_MARGINALS,
   REJECT_ALLOCATION,
   REJECT_REASON_COUNT
 } rejection_reason_t;
@@ -78,7 +115,7 @@ struct bishfpm {
   size_t group_count;
   prepared_event_t workspace;
   bishfpm_stats_t stats;
-  bishfpm_pattern_pressure_t pressure; /* Counters from removed groups only. */
+  bishfpm_pattern_pressure_t pressure; /* counters from removed groups only */
   uint64_t rejected[REJECT_REASON_COUNT];
   bool busy;
 };
@@ -109,22 +146,44 @@ void bishfpm_config_default(bishfpm_config_t *cfg) {
     return;
   }
   cfg->ewma_half_life_ms = BISHFPM_DEFAULT_HALF_LIFE_MS;
+  cfg->baseline_half_life_ms = BISHFPM_DEFAULT_BASELINE_HALF_LIFE_MS;
   cfg->item_rate_threshold = BISHFPM_DEFAULT_ITEM_THRESHOLD;
   cfg->item_share_threshold = BISHFPM_DEFAULT_ITEM_SHARE_THRESHOLD;
+  cfg->item_surge_ratio = BISHFPM_DEFAULT_ITEM_SURGE_RATIO;
+  cfg->surge_mode = BISHFPM_SURGE_BURST;
   cfg->promotion_fraction = BISHFPM_DEFAULT_PROMOTION_FRAC;
   cfg->min_pattern_rate = BISHFPM_DEFAULT_MIN_PATTERN_RATE;
   cfg->min_lift = BISHFPM_DEFAULT_MIN_LIFT;
   cfg->subsumption_ratio = BISHFPM_DEFAULT_SUBSUMPTION_RATIO;
+  cfg->closure_ratio = BISHFPM_DEFAULT_CLOSURE_RATIO;
   cfg->min_itemset_order = BISHFPM_DEFAULT_MIN_ORDER;
   cfg->max_itemset_order = BISHFPM_DEFAULT_MAX_ORDER;
   cfg->topk_k = BISHFPM_DEFAULT_TOPK_K;
   cfg->trigger_cooldown_ms = BISHFPM_DEFAULT_COOLDOWN_MS;
   cfg->max_groups = BISHFPM_DEFAULT_MAX_GROUPS;
-  cfg->max_items_per_group = BISHFPM_DEFAULT_MAX_ITEMS_PER_GROUP;
+  cfg->facet_delimiter = BISHFPM_DEFAULT_FACET_DELIMITER;
+  cfg->max_facets_per_group = BISHFPM_DEFAULT_MAX_FACETS_PER_GROUP;
+  cfg->facet_capacity = BISHFPM_DEFAULT_FACET_CAPACITY;
+  cfg->intersection_capacity = BISHFPM_DEFAULT_INTERSECTION_CAPACITY;
+  cfg->max_intersections_per_event = BISHFPM_DEFAULT_MAX_INTERSECTIONS;
   cfg->hash_seed = BISHFPM_DEFAULT_HASH_SEED;
   cfg->max_event_items = 256;
-  cfg->max_candidates_per_event = 8192;
   cfg->max_memory_bytes = 256U * 1024U * 1024U;
+}
+
+static bool surge_enabled(const bishfpm_config_t *c) {
+  if (c->surge_mode == BISHFPM_SURGE_NONE)
+    return false;
+  if (c->surge_mode == BISHFPM_SURGE_BURST)
+    return true;
+  return c->item_surge_ratio > 0.0;
+}
+
+static double effective_slow_half(const bishfpm_config_t *c) {
+  if (!surge_enabled(c))
+    return 0.0;
+  return c->baseline_half_life_ms > 0.0 ? c->baseline_half_life_ms
+                                        : c->ewma_half_life_ms * 10.0;
 }
 
 /* validate configuration parameters */
@@ -135,6 +194,13 @@ static bool validate_config(const bishfpm_config_t *c) {
   if (!isfinite(c->ewma_half_life_ms) || c->ewma_half_life_ms <= 0.0) {
     return false;
   }
+  if (!isfinite(c->baseline_half_life_ms) || c->baseline_half_life_ms < 0.0) {
+    return false;
+  }
+  if (c->baseline_half_life_ms > 0.0 &&
+      c->baseline_half_life_ms <= c->ewma_half_life_ms) {
+    return false;
+  }
   if (!isfinite(c->item_rate_threshold) || c->item_rate_threshold < 0.0) {
     return false;
   }
@@ -142,11 +208,28 @@ static bool validate_config(const bishfpm_config_t *c) {
       c->item_share_threshold > 1.0) {
     return false;
   }
+  if (!isfinite(c->item_surge_ratio) || c->item_surge_ratio < 0.0) {
+    return false;
+  }
+  if (c->surge_mode != BISHFPM_SURGE_BURST &&
+      c->surge_mode != BISHFPM_SURGE_SHARE &&
+      c->surge_mode != BISHFPM_SURGE_VELOCITY &&
+      c->surge_mode != BISHFPM_SURGE_NONE) {
+    return false;
+  }
+  if (surge_enabled(c) && c->baseline_half_life_ms == 0.0 &&
+      !isfinite(c->ewma_half_life_ms * 10.0)) {
+    return false;
+  }
   if (!isfinite(c->promotion_fraction) || c->promotion_fraction < 0.0 ||
       c->promotion_fraction > 1.0) {
     return false;
   }
   if (!isfinite(c->min_pattern_rate) || c->min_pattern_rate < 0.0) {
+    return false;
+  }
+  if (c->surge_mode == BISHFPM_SURGE_BURST && c->promotion_fraction == 0.0 &&
+      c->min_pattern_rate == 0.0) {
     return false;
   }
   /* admission loss guard: item threshold must not exceed pattern threshold */
@@ -161,6 +244,14 @@ static bool validate_config(const bishfpm_config_t *c) {
       c->subsumption_ratio > 1.0) {
     return false;
   }
+  if (!isfinite(c->closure_ratio) || c->closure_ratio < 0.0 ||
+      c->closure_ratio > 1.0) {
+    return false;
+  }
+  if (c->subsumption_ratio > 0.0 && c->closure_ratio > 0.0 &&
+      c->subsumption_ratio > c->closure_ratio) {
+    return false;
+  }
   if (c->min_itemset_order < 1 ||
       c->min_itemset_order > BISHFPM_MAX_ITEMSET_ORDER) {
     return false;
@@ -172,47 +263,47 @@ static bool validate_config(const bishfpm_config_t *c) {
   if (c->topk_k == 0 || c->topk_k > 1000000) {
     return false;
   }
-  if (!c->max_groups || c->max_groups > 65536 || !c->max_items_per_group ||
-      c->max_items_per_group > 1048576 || !c->max_event_items ||
-      c->max_event_items > BISHFPM_MAX_EVENT_ITEMS ||
-      !c->max_candidates_per_event ||
-      c->max_candidates_per_event > BISHFPM_MAX_EVENT_CANDIDATES ||
-      !c->max_memory_bytes)
+  if (!c->max_facets_per_group || c->max_facets_per_group > 256 ||
+      !c->facet_capacity || c->facet_capacity > 4096 ||
+      c->intersection_capacity > 512 || c->max_intersections_per_event > 256) {
+    return false;
+  }
+  if (!c->max_groups || c->max_groups > 65536 || !c->max_event_items ||
+      c->max_event_items > BISHFPM_MAX_EVENT_ITEMS || !c->max_memory_bytes)
     return false;
   return true;
 }
 
-/* Upper bound on library-requested payload, including concurrent old/new
- * tables during reservation, pruning and cooldown growth; allocator overhead
- * and caller buffers are outside this budget. Limits above bound each factor.
- */
+/* upper bound on library-requested payload, including concurrent old/new
+ * tables during reservation, pruning, and cooldown growth */
 static size_t memory_bound(const bishfpm_config_t *c,
                            const store_config_t *store) {
   size_t store_bytes = store->ops->bytes(store);
   if (store_bytes == SIZE_MAX)
     return SIZE_MAX;
   size_t slot_cap = next_pow2((size_t)c->topk_k * 2);
-  size_t rate_cap = next_pow2((size_t)c->max_items_per_group * 2);
-  if (rate_cap < INITIAL_MARGINAL_CAPACITY)
-    rate_cap = INITIAL_MARGINAL_CAPACITY;
   size_t group_cap = next_pow2((size_t)c->max_groups * 2);
   if (group_cap < INITIAL_GROUP_CAPACITY)
     group_cap = INITIAL_GROUP_CAPACITY;
-  size_t staged = c->max_event_items < c->max_items_per_group
-                      ? c->max_event_items
-                      : c->max_items_per_group;
   size_t cooldown_cap =
       slot_cap > COOLDOWN_GROWTH_LIMIT ? slot_cap : COOLDOWN_GROWTH_LIMIT;
-  /* Include simultaneous old/new tables, all final key copies and the
-   * bounded staging array. Pruning/growth never exceeds these capacities. */
+  size_t str_limit = cooldown_str_limit(cooldown_cap);
+  size_t facets_b =
+      facet_table_max_bytes(c->max_facets_per_group, c->facet_capacity);
+  size_t inter_b =
+      c->intersection_capacity
+          ? intersect_max_bytes(c->intersection_capacity, c->max_itemset_order)
+          : 0;
+  if (!str_limit || facets_b == SIZE_MAX || inter_b == SIZE_MAX)
+    return SIZE_MAX;
   uint64_t per_group =
-      BISHFPM_MAX_GROUP_KEY_LEN + sizeof(bishfpm_rate_table_t) +
-      2 * (uint64_t)rate_cap * sizeof(bishfpm_rate_entry_t) +
-      (uint64_t)c->max_items_per_group * BISHFPM_MAX_ITEM_LEN +
-      (uint64_t)staged * sizeof(bishfpm_rate_entry_t) +
+      BISHFPM_MAX_GROUP_KEY_LEN +
       2 * (uint64_t)cooldown_cap *
-          (sizeof(bishfpm_cooldown_entry_t) + 2 * sizeof(uint32_t));
-  uint64_t total = sizeof(bishfpm_t) + workspace_bytes(c->max_event_items) +
+          (sizeof(bishfpm_cooldown_entry_t) + 2 * sizeof(uint32_t)) +
+      (uint64_t)str_limit + (uint64_t)(str_limit / 2) + (uint64_t)facets_b +
+      (uint64_t)inter_b;
+  uint64_t total = sizeof(bishfpm_t) +
+                   workspace_bytes(c, store->extension != NULL) +
                    2 * (uint64_t)group_cap * sizeof(bishfpm_group_t) +
                    per_group * c->max_groups;
   size_t result, stores;
@@ -263,7 +354,7 @@ static bishfpm_t *create_internal(const bishfpm_config_t *cfg,
   size_t bound = o.memory_mode == BISHFPM_MEMORY_DYNAMIC
                      ? sizeof(bishfpm_t) +
                            INITIAL_GROUP_CAPACITY * sizeof(bishfpm_group_t) +
-                           workspace_bytes(c.max_event_items)
+                           workspace_bytes(&c, extension != NULL)
                      : memory_bound(&c, &selected);
   if (bound == SIZE_MAX || bound > c.max_memory_bytes)
     return NULL;
@@ -314,8 +405,28 @@ static bishfpm_t *create_internal(const bishfpm_config_t *cfg,
       memory_calloc(budget, c.max_event_items, sizeof(const char *));
   engine->workspace.lengths =
       memory_calloc(budget, c.max_event_items, sizeof(size_t));
+  engine->workspace.hashes =
+      memory_calloc(budget, c.max_event_items, sizeof(uint64_t));
+  engine->workspace.facet_undo =
+      memory_calloc(budget, c.max_event_items, sizeof(facet_undo_t));
+  engine->workspace.trigger_buf =
+      memory_calloc(budget, 1, sizeof(bishfpm_trigger_t));
+  engine->workspace.candidate_cap = 1U + (size_t)c.max_intersections_per_event;
+  engine->workspace.candidates = memory_calloc(
+      budget, engine->workspace.candidate_cap, sizeof(wide_candidate_t));
+  engine->workspace.topk_scratch_bytes =
+      extension ? 0
+                : topk_reserve_scratch_bytes(c.topk_k,
+                                             engine->workspace.candidate_cap);
+  if (engine->workspace.topk_scratch_bytes)
+    engine->workspace.topk_scratch =
+        memory_malloc(budget, engine->workspace.topk_scratch_bytes);
   if (!engine->workspace.items || !engine->workspace.keys ||
-      !engine->workspace.lengths) {
+      !engine->workspace.lengths || !engine->workspace.hashes ||
+      !engine->workspace.facet_undo || !engine->workspace.trigger_buf ||
+      !engine->workspace.candidates ||
+      (engine->workspace.topk_scratch_bytes &&
+       !engine->workspace.topk_scratch)) {
     bishfpm_free(engine);
     return NULL;
   }
@@ -367,8 +478,11 @@ static void free_group_resources(bishfpm_group_t *grp) {
     return;
   }
   memory_free(grp->budget, grp->group_key, strlen(grp->group_key) + 1);
-  if (grp->item_rates) {
-    bishfpm_rate_table_free(grp->item_rates);
+  if (grp->facets) {
+    facet_table_free(grp->facets);
+  }
+  if (grp->intersect) {
+    intersect_free(grp->intersect);
   }
   if (grp->store.config)
     grp->store.config->ops->destroy(&grp->store);
@@ -376,6 +490,9 @@ static void free_group_resources(bishfpm_group_t *grp) {
     memory_free(grp->budget, grp->cooldowns,
                 grp->cooldown_cap *
                     (sizeof(bishfpm_cooldown_entry_t) + 2 * sizeof(uint32_t)));
+  }
+  if (grp->cooldown_str) {
+    memory_free(grp->budget, grp->cooldown_str, grp->cooldown_str_cap);
   }
   memset(grp, 0, sizeof(bishfpm_group_t));
 }
@@ -401,6 +518,15 @@ void bishfpm_free(bishfpm_t *engine) {
               engine->cfg.max_event_items * sizeof(const char *));
   memory_free(budget, engine->workspace.lengths,
               engine->cfg.max_event_items * sizeof(size_t));
+  memory_free(budget, engine->workspace.hashes,
+              engine->cfg.max_event_items * sizeof(uint64_t));
+  memory_free(budget, engine->workspace.facet_undo,
+              engine->cfg.max_event_items * sizeof(facet_undo_t));
+  memory_free(budget, engine->workspace.trigger_buf, sizeof(bishfpm_trigger_t));
+  memory_free(budget, engine->workspace.candidates,
+              engine->workspace.candidate_cap * sizeof(wide_candidate_t));
+  memory_free(budget, engine->workspace.topk_scratch,
+              engine->workspace.topk_scratch_bytes);
   if (engine->store_config.extension) {
     store_extension_t *x = engine->store_config.extension;
     x->descriptor.destroy_config(&x->host, x->config);
@@ -493,14 +619,25 @@ static bishfpm_group_t *get_or_create_group(bishfpm_t *engine,
   }
   grp->hash = h;
   bishfpm_rate_init(&grp->group_rate);
+  bishfpm_rate_init(&grp->group_slow_rate);
+  grp->first_time_ms = 0;
+  grp->first_time_set = false;
 
-  /* allocate item rate table */
-  grp->item_rates = rate_table_new_budget(INITIAL_MARGINAL_CAPACITY,
-                                          engine->cfg.max_items_per_group,
-                                          engine->cfg.hash_seed, grp->budget);
-  if (!grp->item_rates) {
+  grp->facets = facet_table_new(
+      engine->cfg.max_facets_per_group, engine->cfg.facet_capacity,
+      engine->cfg.facet_delimiter, engine->cfg.hash_seed, grp->budget);
+  if (!grp->facets) {
     free_group_resources(grp);
     return NULL;
+  }
+  if (engine->cfg.intersection_capacity) {
+    grp->intersect = intersect_new(engine->cfg.intersection_capacity,
+                                   engine->cfg.max_itemset_order,
+                                   engine->cfg.hash_seed, grp->budget);
+    if (!grp->intersect) {
+      free_group_resources(grp);
+      return NULL;
+    }
   }
 
   if (!engine->store_config.ops->create(&grp->store, grp->budget)) {
@@ -523,8 +660,7 @@ static bishfpm_group_t *get_or_create_group(bishfpm_t *engine,
 _Static_assert(sizeof(bishfpm_cooldown_entry_t) % _Alignof(uint32_t) == 0,
                "cooldown entry size must be a multiple of uint32_t alignment");
 
-/* identities are dense; a separate index keeps <=50% load even at saturation;
- * the index shares the allocation, after the aligned entry array */
+/* identities are dense; a separate index keeps <=50% load even at saturation */
 static uint32_t *cooldown_index(bishfpm_cooldown_entry_t *table,
                                 size_t capacity) {
   return (uint32_t *)(table + capacity);
@@ -540,7 +676,7 @@ static void cooldown_index_insert(bishfpm_cooldown_entry_t *table,
   index[slot] = (uint32_t)entry_index + 1;
 }
 
-/* read-only identity lookup: callers decide whether to refresh the timestamp */
+/* read-only identity lookup; callers decide whether to refresh timestamp */
 static bishfpm_cooldown_entry_t *
 find_cooldown(bishfpm_group_t *grp, uint64_t hash, const char *pattern) {
   size_t mask = 2 * grp->cooldown_cap - 1;
@@ -548,11 +684,30 @@ find_cooldown(bishfpm_group_t *grp, uint64_t hash, const char *pattern) {
   size_t slot = hash & mask;
   while (index[slot]) {
     bishfpm_cooldown_entry_t *entry = &grp->cooldowns[index[slot] - 1];
-    if (entry->hash == hash && strcmp(entry->pattern, pattern) == 0)
+    if (entry->hash == hash && cooldown_matches(grp, entry, pattern))
       return entry;
     slot = (slot + 1) & mask;
   }
   return NULL;
+}
+
+/* compact text cooldown strings in place; offsets are strictly monotonic */
+static void cooldown_str_compact(bishfpm_group_t *grp, size_t count) {
+  if (!grp->cooldown_str) {
+    grp->cooldown_str_used = 0;
+    return;
+  }
+  size_t pos = 0;
+  for (size_t i = 0; i < count; i++) {
+    bishfpm_cooldown_entry_t *tc = &grp->cooldowns[i];
+    size_t len = (size_t)tc->str_len + 1;
+    if (tc->str_off != pos) {
+      memmove(grp->cooldown_str + pos, grp->cooldown_str + tc->str_off, len);
+      tc->str_off = (uint32_t)pos;
+    }
+    pos += len;
+  }
+  grp->cooldown_str_used = pos;
 }
 
 /* expire entries in place without allocating; only allocate on growth */
@@ -573,21 +728,14 @@ static size_t cooldown_maintain(bishfpm_group_t *grp, size_t capacity,
       grp->cooldowns[count] = *entry;
     count++;
   }
-  if (capacity == grp->cooldown_cap) {
-    if (count != grp->cooldown_count) {
-      memset(cooldown_index(grp->cooldowns, capacity), 0,
-             2 * capacity * sizeof(uint32_t));
-      for (size_t i = 0; i < count; i++)
-        cooldown_index_insert(grp->cooldowns, capacity, i);
-      grp->cooldown_count = count;
-    }
-    grp->cooldown_oldest_ms = oldest;
-    return count;
-  }
+  if (count != grp->cooldown_count)
+    cooldown_str_compact(grp, count);
   size_t bytes_per_entry =
       sizeof(bishfpm_cooldown_entry_t) + 2 * sizeof(uint32_t);
   bishfpm_cooldown_entry_t *table =
-      memory_calloc(grp->budget, capacity, bytes_per_entry);
+      capacity == grp->cooldown_cap
+          ? NULL
+          : memory_calloc(grp->budget, capacity, bytes_per_entry);
   if (!table) {
     if (count != grp->cooldown_count) {
       memset(cooldown_index(grp->cooldowns, grp->cooldown_cap), 0,
@@ -610,6 +758,40 @@ static size_t cooldown_maintain(bishfpm_group_t *grp, size_t capacity,
   grp->cooldown_count = count;
   grp->cooldown_oldest_ms = oldest;
   return count;
+}
+
+static bool cooldown_str_reserve(bishfpm_group_t *grp, size_t need,
+                                 uint64_t ref_time, uint64_t cooldown_ms,
+                                 bool can_expire) {
+  if (grp->cooldown_str &&
+      grp->cooldown_str_used + need <= grp->cooldown_str_cap)
+    return true;
+  if (can_expire) {
+    cooldown_maintain(grp, grp->cooldown_cap, ref_time, cooldown_ms, true);
+    if (grp->cooldown_str &&
+        grp->cooldown_str_used + need <= grp->cooldown_str_cap)
+      return true;
+  }
+  size_t limit = cooldown_str_limit(grp->cooldown_cap);
+  if (!limit || grp->cooldown_str_used + need > limit)
+    return false;
+  size_t new_cap =
+      grp->cooldown_str_cap ? grp->cooldown_str_cap : COOLDOWN_STR_INIT;
+  while (new_cap < grp->cooldown_str_used + need && new_cap < limit)
+    new_cap *= 2;
+  if (new_cap > limit)
+    new_cap = limit;
+  if (new_cap < grp->cooldown_str_used + need)
+    return false;
+  char *next = memory_malloc(grp->budget, new_cap);
+  if (!next)
+    return false;
+  if (grp->cooldown_str && grp->cooldown_str_used)
+    memcpy(next, grp->cooldown_str, grp->cooldown_str_used);
+  memory_free(grp->budget, grp->cooldown_str, grp->cooldown_str_cap);
+  grp->cooldown_str = next;
+  grp->cooldown_str_cap = new_cap;
+  return true;
 }
 
 /* check cooldown and record notification identity independently of residency */
@@ -648,10 +830,27 @@ static bool check_and_update_cooldown(bishfpm_group_t *grp, uint64_t hash,
     *saturated = true;
     return true;
   }
+  size_t pat_len = strnlen(pattern, BISHFPM_MAX_PATTERN_LEN);
+  if (pat_len >= BISHFPM_MAX_PATTERN_LEN) {
+    *saturated = true;
+    return true;
+  }
+  bool expire_now = grp->cooldown_count &&
+                    ref_time >= grp->cooldown_oldest_ms &&
+                    ref_time - grp->cooldown_oldest_ms >= cooldown_ms;
+  if (!cooldown_str_reserve(grp, pat_len + 1, ref_time, cooldown_ms,
+                            expire_now)) {
+    *saturated = true;
+    return true;
+  }
   size_t entry_index = grp->cooldown_count++;
   bishfpm_cooldown_entry_t *entry = &grp->cooldowns[entry_index];
   entry->hash = hash;
-  snprintf(entry->pattern, BISHFPM_MAX_PATTERN_LEN, "%s", pattern);
+  entry->str_off = (uint32_t)grp->cooldown_str_used;
+  entry->str_len = (uint16_t)pat_len;
+  memcpy(grp->cooldown_str + grp->cooldown_str_used, pattern, pat_len);
+  grp->cooldown_str[grp->cooldown_str_used + pat_len] = '\0';
+  grp->cooldown_str_used += pat_len + 1;
   entry->last_trigger_ms = ref_time;
   entry->item_count = item_count;
   if (grp->cooldown_count == 1 || ref_time < grp->cooldown_oldest_ms)
@@ -746,9 +945,10 @@ static bool is_candidate_subsumed(bishfpm_group_t *grp,
         now_ms - slot->last_trigger_ms >= cooldown_ms) {
       continue; /* expired */
     }
-    if (slot->item_count < subset_len) {
-      if (is_pattern_subset(slot->pattern, subset_items, subset_len)) {
-        double parent_rate = store_query_lower(grp, slot->pattern, now_ms);
+    if (slot->item_count < subset_len && grp->cooldown_str) {
+      const char *pat = grp->cooldown_str + slot->str_off;
+      if (is_pattern_subset(pat, subset_items, subset_len)) {
+        double parent_rate = store_query_lower(grp, pat, now_ms);
         if (parent_rate > 0.0 &&
             candidate_rate < subsumption_ratio * parent_rate) {
           return true; /* subsumed by active parent pattern */
@@ -796,8 +996,8 @@ static double compute_subset_lift(size_t subset_len, double p_rate,
     mantissa = frexp(mantissa, &adjustment);
     exponent += adjustment;
   }
-  /* At most 32 items keeps exponent arithmetic safely within int. Only this
-   * final scaling may underflow or overflow the actual lift value. */
+  /* at most 128 items keeps exponent arithmetic safely within int; only this
+   * final scaling may underflow or overflow the actual lift value */
   return scalbn(mantissa, exponent);
 }
 
@@ -875,79 +1075,195 @@ static void notify_candidate(bishfpm_eval_ctx_t *ctx,
     if (ctx->engine->cfg.min_lift <= 0.0)
       lift =
           compute_subset_lift(subset_len, p_rate, ctx->group_rate, marginals);
-    bishfpm_trigger_t trig;
-    memcpy(trig.pattern, pattern, pattern_len + 1);
-    bishfpm_itemset_format(pattern, trig.formatted, sizeof(trig.formatted));
-    trig.pattern_rate = p_rate;
-    trig.pattern_upper_bound = update.upper;
-    trig.pattern_error = update.error;
-    trig.group_rate = ctx->group_rate;
-    trig.rate_fraction = frac;
-    trig.lift = lift;
-    trig.item_count = (uint32_t)subset_len;
-    trig.timestamp = ctx->timestamp_ms;
+    bishfpm_trigger_t *trig = ctx->engine->workspace.trigger_buf;
+    memcpy(trig->pattern, pattern, pattern_len + 1);
+    bishfpm_itemset_format(pattern, trig->formatted, sizeof(trig->formatted));
+    trig->pattern_rate = p_rate;
+    trig->pattern_upper_bound = update.upper;
+    trig->pattern_error = update.error;
+    trig->group_rate = ctx->group_rate;
+    trig->rate_fraction = frac;
+    trig->lift = lift;
+    trig->item_count = (uint32_t)subset_len;
+    trig->timestamp = ctx->timestamp_ms;
 
     ctx->engine->stats.callbacks_delivered++;
-    ctx->cb(ctx->grp->group_key, &trig, ctx->udata);
+    ctx->cb(ctx->grp->group_key, trig, ctx->udata);
   }
 }
 
-/* inputs and all possible subset lengths were validated by prepare_event;
- * append each prefix once per order, preserving lexicographic enumeration */
-static void evaluate_combinations(bishfpm_eval_ctx_t *ctx, size_t count,
-                                  size_t target, size_t start, size_t depth,
-                                  const char **items, double *marginals,
-                                  char *pattern, size_t length) {
-  if (depth == target) {
-    pattern[length] = 0;
-    topk_result_t update;
-    if (ctx->update_text) {
-      uint64_t hash =
-          bishfpm_murmur3_64(pattern, length, ctx->engine->cfg.hash_seed);
-      update = store_extension_update_count(
-          ctx->engine->store_config.extension,
-          ctx->update_text(ctx->grp->store.state.extension, pattern, length,
-                           hash, ctx->weight, ctx->timestamp_ms),
-          hash);
-    } else {
-      update = topk_add_sized(ctx->grp->store.state.text, pattern, length,
-                              ctx->weight, ctx->timestamp_ms);
-      bishfpm_pattern_pressure_t *p = &ctx->grp->pressure;
-      p->candidates_evaluated++;
-      if (ctx->weight == 0)
-        p->zero_weight_queries++;
-      else if (!update.accepted)
-        p->rejected_updates++;
-      else if (update.was_present)
-        p->resident_updates++;
-      else if (update.present)
-        p->admissions++;
-      else
-        p->filtered_updates++;
-      p->replacements += update.replaced;
-    }
-    if (candidate_promoted(ctx, depth, update))
-      notify_candidate(ctx, items, depth, update, pattern, length, update.hash,
-                       marginals);
-    return;
+/* check whether sorted index sequence sup strictly contains sub */
+static bool indices_strict_superset(const uint16_t *sup, uint16_t sup_len,
+                                    const uint16_t *sub, uint16_t sub_len) {
+  if (sup_len <= sub_len)
+    return false;
+  uint16_t i = 0, j = 0;
+  while (i < sup_len && j < sub_len) {
+    if (sup[i] < sub[j])
+      i++;
+    else if (sup[i] == sub[j]) {
+      i++;
+      j++;
+    } else
+      return false;
   }
-  size_t needed = target - depth;
-  for (size_t i = start; i + needed <= count; i++) {
-    size_t pos = length;
-    if (depth)
-      pattern[pos++] = BISHFPM_ITEM_DELIM;
-    const prepared_item_t *item = &ctx->event->items[i];
-    size_t item_length = item->length;
-    items[depth] = item->key;
-    marginals[depth] = item->marginal;
-    memcpy(pattern + pos, item->key, item_length);
-    evaluate_combinations(ctx, count, target, i + 1, depth + 1, items,
-                          marginals, pattern, pos + item_length);
-  }
+  return j == sub_len;
 }
-static int compare_lengths(const void *a, const void *b) {
-  size_t x = *(const size_t *)a, y = *(const size_t *)b;
-  return (x < y) - (x > y);
+
+static topk_result_t update_text_candidate(bishfpm_eval_ctx_t *ctx,
+                                           const char *pattern, size_t length,
+                                           uint64_t hash) {
+  if (ctx->update_text) {
+    return store_extension_update_count(
+        ctx->engine->store_config.extension,
+        ctx->update_text(ctx->grp->store.state.extension, pattern, length, hash,
+                         ctx->weight, ctx->timestamp_ms),
+        hash);
+  }
+  topk_result_t update = topk_add_sized(ctx->grp->store.state.text, pattern,
+                                        length, ctx->weight, ctx->timestamp_ms);
+  bishfpm_pattern_pressure_t *p = &ctx->grp->pressure;
+  p->candidates_evaluated++;
+  if (ctx->weight == 0)
+    p->zero_weight_queries++;
+  else if (!update.accepted)
+    p->rejected_updates++;
+  else if (update.was_present)
+    p->resident_updates++;
+  else if (update.present)
+    p->admissions++;
+  else
+    p->filtered_updates++;
+  p->replacements += update.replaced;
+  return update;
+}
+
+/* build root coalesced candidate E and collect unique proper intersections
+ * E ∩ R into workspace->candidates[0..total-1] without mutating store or idx */
+static size_t collect_wide_candidates(bishfpm_t *engine, bishfpm_group_t *grp,
+                                      prepared_event_t *event, size_t elevated,
+                                      uint64_t now, uint32_t *stale_out,
+                                      size_t *stale_count) {
+  if (stale_count)
+    *stale_count = 0;
+  wide_candidate_t *cands = event->candidates;
+  wide_candidate_t *root = &cands[0];
+
+  /* serialize coalesced elevated set E into candidate slot 0 */
+  size_t plen = 0;
+  uint16_t e_count = (uint16_t)elevated;
+  for (uint16_t i = 0; i < e_count; i++) {
+    const prepared_item_t *item = &event->items[i];
+    size_t need = (i ? 1U : 0U) + item->length;
+    if (plen + need >= BISHFPM_MAX_PATTERN_LEN)
+      return 0;
+    if (i)
+      root->pattern[plen++] = BISHFPM_ITEM_DELIM;
+    memcpy(root->pattern + plen, item->key, item->length);
+    plen += item->length;
+    root->item_indices[i] = i;
+  }
+  root->pattern[plen] = '\0';
+  root->pattern_len = (uint16_t)plen;
+  root->item_count = e_count;
+  root->hash = bishfpm_murmur3_64(root->pattern, plen, engine->cfg.hash_seed);
+
+  /* collect unique proper intersections E ∩ R before upserting E */
+  size_t extra = 0;
+  if (grp->intersect && engine->cfg.max_intersections_per_event) {
+    extra = intersect_collect(
+        grp->intersect, &grp->store, event->keys, event->lengths, event->hashes,
+        e_count, engine->cfg.min_itemset_order,
+        engine->cfg.max_intersections_per_event, now,
+        engine->cfg.ewma_half_life_ms, cands, stale_out, stale_count);
+  }
+  return 1U + extra;
+}
+
+/* evaluate coalesced elevated set E plus bounded CICLAD resident intersections
+ */
+static void evaluate_wide_candidates(bishfpm_eval_ctx_t *ctx, size_t total) {
+  bishfpm_t *engine = ctx->engine;
+  prepared_event_t *event = &engine->workspace;
+  wide_candidate_t *cands = event->candidates;
+
+  /* pass 1: update store and refresh shadow intersection index */
+  uint64_t slot_hashes[BISHFPM_MAX_ITEMSET_ORDER];
+  uint16_t slot_offsets[BISHFPM_MAX_ITEMSET_ORDER];
+  uint16_t slot_lengths[BISHFPM_MAX_ITEMSET_ORDER];
+  for (size_t ci = 0; ci < total; ci++) {
+    wide_candidate_t *c = &cands[ci];
+    c->update = update_text_candidate(ctx, c->pattern, c->pattern_len, c->hash);
+    if (ctx->grp->intersect && c->update.present) {
+      uint16_t off = 0;
+      for (uint16_t k = 0; k < c->item_count; k++) {
+        uint16_t ei = c->item_indices[k];
+        if (k)
+          off++;
+        slot_hashes[k] = event->hashes[ei];
+        slot_offsets[k] = off;
+        slot_lengths[k] = (uint16_t)event->lengths[ei];
+        off = (uint16_t)(off + slot_lengths[k]);
+      }
+      intersect_upsert(ctx->grp->intersect, &ctx->grp->store, c->pattern,
+                       c->pattern_len, c->hash, slot_hashes, slot_offsets,
+                       slot_lengths, c->item_count, c->update.lower,
+                       ctx->timestamp_ms, engine->cfg.ewma_half_life_ms);
+    }
+  }
+
+  /* pass 2: closure suppression and notification (largest to smallest) */
+  const char *sub_items[BISHFPM_MAX_ITEMSET_ORDER];
+  double marginals[BISHFPM_MAX_ITEMSET_ORDER];
+  double closure = engine->cfg.closure_ratio;
+  for (size_t ci = 0; ci < total; ci++) {
+    wide_candidate_t *c = &cands[ci];
+    bool evicted = false;
+    if (total > 1 && c->update.present) {
+      store_result_t live = ctx->grp->store.config->ops->query_text(
+          &ctx->grp->store, c->pattern, ctx->timestamp_ms);
+      if (!live.count.present) {
+        c->update.present = false;
+        evicted = true;
+      } else {
+        c->update.lower = live.count.lower;
+        c->update.error = live.count.error;
+        c->update.upper = isinf(live.count.error) ? INFINITY : live.count.upper;
+      }
+    }
+    if (!candidate_promoted(ctx, c->item_count, c->update) || evicted)
+      continue;
+    if (closure > 0.0 && c->update.lower > 0.0) {
+      bool closed_out = false;
+      for (size_t si = 0; si < total; si++) {
+        if (si == ci)
+          continue;
+        wide_candidate_t *sup = &cands[si];
+        if (sup->item_count <= c->item_count || !sup->update.present)
+          continue;
+        if (!indices_strict_superset(sup->item_indices, sup->item_count,
+                                     c->item_indices, c->item_count))
+          continue;
+        double sup_lower =
+            store_query_lower(ctx->grp, sup->pattern, ctx->timestamp_ms);
+        if (sup_lower > 0.0 && sup_lower >= closure * c->update.lower) {
+          closed_out = true;
+          break;
+        }
+      }
+      if (closed_out) {
+        engine->stats.triggers_suppressed++;
+        continue;
+      }
+    }
+    for (uint16_t k = 0; k < c->item_count; k++) {
+      uint16_t ei = c->item_indices[k];
+      sub_items[k] = event->items[ei].key;
+      marginals[k] = event->items[ei].marginal;
+    }
+    notify_candidate(ctx, sub_items, c->item_count, c->update, c->pattern,
+                     c->pattern_len, c->hash, marginals);
+  }
 }
 
 static int compare_prepared_items(const void *a, const void *b) {
@@ -955,11 +1271,10 @@ static int compare_prepared_items(const void *a, const void *b) {
   return strcmp(x->key, y->key);
 }
 
-/* Pure preparation: validates, canonicalizes and admits work before group
- * state. */
+/* pure preparation: validates and canonicalizes input items before group state
+ */
 static int prepare_event(bishfpm_t *engine, const char *const *items,
-                         size_t num_items, prepared_event_t *event,
-                         rejection_reason_t *reason) {
+                         size_t num_items, prepared_event_t *event) {
   size_t valid = 0;
   for (size_t i = 0; i < num_items; i++) {
     if (!items[i] || !items[i][0])
@@ -968,11 +1283,10 @@ static int prepare_event(bishfpm_t *engine, const char *const *items,
     if (length >= BISHFPM_MAX_ITEM_LEN ||
         memchr(items[i], BISHFPM_ITEM_DELIM, length))
       return -1;
-    event->items[valid++] = (prepared_item_t){items[i], length, 0, 0, NULL};
+    event->items[valid++] = (prepared_item_t){items[i], length, 0, 0, false};
   }
   qsort(event->items, valid, sizeof(*event->items), compare_prepared_items);
   event->count = 0;
-  size_t total_length = 0;
   for (size_t i = 0; i < valid; i++) {
     if (i && strcmp(event->items[i].key, event->items[i - 1].key) == 0)
       continue;
@@ -980,44 +1294,11 @@ static int prepare_event(bishfpm_t *engine, const char *const *items,
     event->items[n] = event->items[i];
     event->items[n].hash = bishfpm_murmur3_64(
         event->items[n].key, event->items[n].length, engine->cfg.hash_seed);
-    total_length += event->items[n].length;
     event->keys[n] = event->items[n].key;
     event->lengths[n] = event->items[n].length;
+    event->hashes[n] = event->items[n].hash;
   }
-  if (!event->count)
-    return 0;
-  /* Valid items still update marginals when no configured order can fit. */
-  if (event->count < engine->cfg.min_itemset_order)
-    return 1;
-  size_t max_k = event->count < engine->cfg.max_itemset_order
-                     ? event->count
-                     : engine->cfg.max_itemset_order;
-  size_t length = total_length + max_k - 1;
-  if (length >= BISHFPM_MAX_PATTERN_LEN && max_k < event->count) {
-    qsort(event->lengths, event->count, sizeof(*event->lengths),
-          compare_lengths);
-    length = max_k - 1;
-    for (size_t i = 0; i < max_k; i++)
-      length += event->lengths[i];
-    for (size_t i = 0; i < event->count; i++)
-      event->lengths[i] = event->items[i].length;
-  }
-  if (length >= BISHFPM_MAX_PATTERN_LEN) {
-    *reason = REJECT_PATTERN_LENGTH;
-    return -1;
-  }
-  uint64_t combinations = 1, work = 0;
-  for (size_t k = 1; k <= max_k; k++) {
-    combinations = combinations * (event->count - k + 1) / k;
-    if (k >= engine->cfg.min_itemset_order)
-      work += combinations;
-    if (work > engine->cfg.max_candidates_per_event ||
-        combinations > UINT64_MAX / (event->count + 1)) {
-      *reason = REJECT_CANDIDATES;
-      return -1;
-    }
-  }
-  return 1;
+  return event->count ? 1 : 0;
 }
 
 int bishfpm_add_event_weighted(bishfpm_t *engine, const char *group_key,
@@ -1027,7 +1308,7 @@ int bishfpm_add_event_weighted(bishfpm_t *engine, const char *group_key,
   if (!engine)
     return -1;
   engine->stats.events_total++;
-  /* These exits never acquire or release the outer call's busy guard. */
+  /* these exits never acquire or release the outer call's busy guard */
   if (!group_key || (!items && num_items) || engine->busy) {
     engine->rejected[engine->busy ? REJECT_REENTRANT : REJECT_INVALID]++;
     engine->stats.events_rejected++;
@@ -1055,8 +1336,7 @@ int bishfpm_add_event_weighted(bishfpm_t *engine, const char *group_key,
   rejection_reason_t reason = REJECT_INVALID;
   int result = -1;
   prepared_event_t *event = &engine->workspace;
-  int prepared = prepare_event(engine, items, num_items, event, &reason);
-  budget_rejection = reason == REJECT_CANDIDATES;
+  int prepared = prepare_event(engine, items, num_items, event);
   if (prepared <= 0) {
     result = prepared;
     if (!prepared)
@@ -1064,7 +1344,7 @@ int bishfpm_add_event_weighted(bishfpm_t *engine, const char *group_key,
     goto finalize;
   }
 
-  /* Reserve all fallible group/marginal storage before committing counters. */
+  /* reserve all fallible group and facet storage before committing counters */
   size_t old_group_count = engine->group_count;
   reason = REJECT_ALLOCATION;
   bishfpm_group_t *grp = get_or_create_group(engine, group_key, &reason);
@@ -1073,95 +1353,197 @@ int bishfpm_add_event_weighted(bishfpm_t *engine, const char *group_key,
     goto finalize;
   }
   store_reservation_t store_reservation = {0};
-  size_t missing_marginals = 0;
-  for (size_t i = 0; i < event->count; i++) {
-    bishfpm_rate_entry_t *entry = rate_table_find(
-        grp->item_rates, event->items[i].key, event->items[i].hash);
-    event->items[i].entry = entry;
-    if (!entry)
-      missing_marginals++;
-  }
   uint64_t now = effective_time(timestamp_ms, grp->max_time_ms);
-  double effective_weight = 0;
-  int store_ready = 1;
-  if (engine->store_config.extension) {
-    effective_weight = decay_since((double)weight, timestamp_ms, now,
-                                   engine->cfg.ewma_half_life_ms);
-    store_extension_t *x = engine->store_config.extension;
-    bishfpm_store_event_t view = {event->keys,
-                                  event->lengths,
-                                  event->count,
-                                  now,
-                                  effective_weight,
-                                  engine->cfg.min_itemset_order,
-                                  engine->cfg.max_itemset_order};
-    store_ready = x->descriptor.prepare_event(grp->store.state.extension, &view,
-                                              &store_reservation.token);
-  }
-  if (store_ready != 1) {
-    reason = store_ready == 0 ? REJECT_CANDIDATES : REJECT_ALLOCATION;
-    budget_rejection = store_ready == 0;
+  double fast_half = engine->cfg.ewma_half_life_ms;
+  double slow_half = effective_slow_half(&engine->cfg);
+  double effective_weight =
+      decay_since((double)weight, timestamp_ms, now, fast_half);
+  double slow_weight =
+      slow_half > 0.0
+          ? decay_since((double)weight, timestamp_ms, now, slow_half)
+          : 0.0;
+  size_t raw_count = event->count;
+  size_t raw_len = raw_count ? raw_count - 1 : 0;
+  for (size_t i = 0; i < raw_count; i++)
+    raw_len += event->lengths[i];
+  bool need_preflight = raw_count > engine->cfg.max_itemset_order ||
+                        raw_len >= BISHFPM_MAX_PATTERN_LEN;
+  bool may_grow_pool =
+      !engine->store_config.extension && effective_weight > 0.0 &&
+      grp->store.state.text && !grp->store.state.text->arena_backed &&
+      grp->store.state.text->str_cap < grp->store.state.text->str_max_cap;
+  bool record_undo =
+      need_preflight || engine->store_config.extension != NULL || may_grow_pool;
+  facet_reservation_t facet_res = {0};
+  if (!facet_table_prepare(grp->facets, event->keys, event->lengths, raw_count,
+                           now, slow_half, &facet_res)) {
+    reason = REJECT_ALLOCATION;
     if (engine->group_count != old_group_count) {
       free_group_resources(grp);
       engine->group_count--;
     }
     goto finalize;
   }
-  if (missing_marginals) {
-    size_t old_cap = grp->item_rates->capacity;
-    rate_prepare_result_t reservation =
-        rate_table_prepare_result(grp->item_rates, event->keys, event->count);
-    if (reservation != RATE_PREPARED) {
-      if (engine->store_config.extension)
-        store_cancel(&grp->store, &store_reservation);
-      reason = reservation == RATE_LIMIT ? REJECT_MARGINALS : REJECT_ALLOCATION;
+
+  /* stage 1: compute provisional group rates and update facets once;
+   * undo logs guarantee exact zero-mutation rollback on any rejection */
+  bishfpm_rate_t next_gf = grp->group_rate;
+  bishfpm_rate_t next_gs = grp->group_slow_rate;
+  double group_rate =
+      bishfpm_rate_update_weighted(&next_gf, now, fast_half, effective_weight);
+  double group_slow =
+      slow_half > 0.0
+          ? bishfpm_rate_update_weighted(&next_gs, now, slow_half, slow_weight)
+          : 0.0;
+  uint64_t elapsed = grp->first_time_set && now > grp->first_time_ms
+                         ? now - grp->first_time_ms
+                         : 0;
+  size_t elevated = 0, elevated_len = 0;
+  for (size_t i = 0; i < raw_count; i++) {
+    prepared_item_t *item = &event->items[i];
+    item->elevated = false;
+    facet_update_t u = facet_table_update(
+        grp->facets, item->key, item->length, item->hash, effective_weight,
+        slow_weight, now, fast_half, slow_half,
+        record_undo ? &event->facet_undo[i] : NULL);
+    if (u.dropped || (!u.present && effective_weight > 0.0))
+      continue;
+    item->marginal = u.fast_upper;
+    double share = group_rate > 0.0 ? u.fast_lower / group_rate : 0.0;
+    if (u.fast_lower < engine->cfg.item_rate_threshold)
+      continue;
+    if (engine->cfg.item_share_threshold > 0.0 &&
+        share < engine->cfg.item_share_threshold)
+      continue;
+    if (slow_half > 0.0) {
+      if (engine->cfg.surge_mode == BISHFPM_SURGE_BURST) {
+        double q_req = fmax(
+            engine->cfg.promotion_fraction,
+            group_rate > 0.0 ? engine->cfg.min_pattern_rate / group_rate : 0.0);
+        if (!facet_burst_passes(u.fast_lower, u.slow_rate, group_rate,
+                                group_slow, 0.5 * q_req))
+          continue;
+      } else {
+        double surge = facet_surge_score(engine->cfg.surge_mode, u.fast_lower,
+                                         u.slow_rate, group_rate, group_slow,
+                                         elapsed, fast_half, slow_half);
+        if (surge < engine->cfg.item_surge_ratio)
+          continue;
+      }
+    }
+    item->elevated = true;
+    elevated_len += (elevated ? 1U : 0U) + item->length;
+    elevated++;
+  }
+
+  /* compact elevated items so plugin prepare and candidate collection see the
+   * exact coalesced identity E */
+  size_t compacted = 0;
+  for (size_t i = 0; i < raw_count; i++) {
+    if (event->items[i].elevated) {
+      event->items[compacted] = event->items[i];
+      event->keys[compacted] = event->items[compacted].key;
+      event->lengths[compacted] = event->items[compacted].length;
+      event->hashes[compacted] = event->items[compacted].hash;
+      compacted++;
+    }
+  }
+  event->count = compacted;
+
+  bool over_order = elevated > engine->cfg.max_itemset_order;
+  bool over_len = elevated >= engine->cfg.min_itemset_order &&
+                  elevated_len >= BISHFPM_MAX_PATTERN_LEN;
+
+  /* collect exact host-selected candidates before plugin prepare_event or topk
+   * string reservation, without mutating intersect or store; defer stale-slot
+   * eviction until after commit */
+  size_t total_candidates = 0;
+  uint32_t stale_slots[512];
+  size_t stale_count = 0;
+  const char *cand_pats[257];
+  size_t cand_lens[257];
+  uint64_t cand_hashes[257];
+  if (!over_order && !over_len && elevated >= engine->cfg.min_itemset_order) {
+    total_candidates = collect_wide_candidates(engine, grp, event, elevated,
+                                               now, stale_slots, &stale_count);
+    for (size_t ci = 0; ci < total_candidates; ci++) {
+      cand_pats[ci] = event->candidates[ci].pattern;
+      cand_lens[ci] = event->candidates[ci].pattern_len;
+      cand_hashes[ci] = event->candidates[ci].hash;
+    }
+  }
+
+  if (engine->store_config.extension) {
+    store_extension_t *x = engine->store_config.extension;
+    bishfpm_store_event_t view = {event->keys,
+                                  event->lengths,
+                                  elevated,
+                                  now,
+                                  effective_weight,
+                                  engine->cfg.min_itemset_order,
+                                  engine->cfg.max_itemset_order,
+                                  total_candidates ? cand_pats : NULL,
+                                  total_candidates ? cand_lens : NULL,
+                                  total_candidates};
+    int store_ready = x->descriptor.prepare_event(
+        grp->store.state.extension, &view, &store_reservation.token);
+    if (store_ready != 1) {
+      facet_table_undo(grp->facets, event->facet_undo, raw_count);
+      facet_table_rollback(grp->facets, &facet_res);
+      reason = store_ready == 0 ? REJECT_CANDIDATES : REJECT_ALLOCATION;
+      budget_rejection = store_ready == 0;
       if (engine->group_count != old_group_count) {
         free_group_resources(grp);
         engine->group_count--;
       }
-      budget_rejection = reservation == RATE_LIMIT;
       goto finalize;
     }
-    bool rehashed = grp->item_rates->capacity != old_cap;
-    for (size_t i = 0; i < event->count; i++) {
-      if (rehashed || !event->items[i].entry)
-        event->items[i].entry = rate_table_find(
-            grp->item_rates, event->items[i].key, event->items[i].hash);
+  }
+
+  if (over_order || over_len) {
+    facet_table_undo(grp->facets, event->facet_undo, raw_count);
+    facet_table_rollback(grp->facets, &facet_res);
+    if (engine->store_config.extension)
+      store_cancel(&grp->store, &store_reservation);
+    reason = over_order ? REJECT_CANDIDATES : REJECT_PATTERN_LENGTH;
+    budget_rejection = over_order;
+    if (engine->group_count != old_group_count) {
+      free_group_resources(grp);
+      engine->group_count--;
+    }
+    goto finalize;
+  }
+
+  if (may_grow_pool && total_candidates) {
+    if (!topk_str_reserve_batch(grp->store.state.text, cand_pats, cand_lens,
+                                cand_hashes, total_candidates, effective_weight,
+                                now, event->topk_scratch,
+                                event->topk_scratch_bytes)) {
+      facet_table_undo(grp->facets, event->facet_undo, raw_count);
+      facet_table_rollback(grp->facets, &facet_res);
+      reason = REJECT_ALLOCATION;
+      if (engine->group_count != old_group_count) {
+        free_group_resources(grp);
+        engine->group_count--;
+      }
+      goto finalize;
     }
   }
 
-  /* built-ins do not consume weight during pure capacity preflight; preserve
-   * the legacy rejection path's avoidance of unnecessary decay arithmetic */
-  if (!engine->store_config.extension)
-    effective_weight = decay_since((double)weight, timestamp_ms, now,
-                                   engine->cfg.ewma_half_life_ms);
   if (engine->store_config.extension)
     store_commit(&grp->store, &store_reservation);
-  grp->max_time_ms = now;
-  engine->stats.events_accepted++;
-  double group_rate = bishfpm_rate_update_weighted(
-      &grp->group_rate, now, engine->cfg.ewma_half_life_ms, effective_weight);
-  size_t elevated = 0;
-  for (size_t i = 0; i < event->count; i++) {
-    prepared_item_t *item = &event->items[i];
-    double ir = bishfpm_rate_update_weighted(&item->entry->rate, now,
-                                             engine->cfg.ewma_half_life_ms,
-                                             effective_weight);
-    item->marginal = ir;
-    double share = group_rate > 0 ? ir / group_rate : 0;
-    if (ir >= engine->cfg.item_rate_threshold &&
-        (engine->cfg.item_share_threshold <= 0 ||
-         share >= engine->cfg.item_share_threshold)) {
-      event->items[elevated++] = *item;
-    }
+  if (!grp->first_time_set) {
+    grp->first_time_ms = now;
+    grp->first_time_set = true;
   }
-
-  event->count = elevated;
+  grp->max_time_ms = now;
+  grp->group_rate = next_gf;
+  grp->group_slow_rate = next_gs;
+  engine->stats.events_accepted++;
+  if (stale_count)
+    intersect_evict_slots(grp->intersect, stale_slots, stale_count);
   result = 0;
-  if (elevated >= engine->cfg.min_itemset_order) {
-    size_t max_k = elevated < engine->cfg.max_itemset_order
-                       ? elevated
-                       : engine->cfg.max_itemset_order;
+  if (total_candidates) {
     bishfpm_eval_ctx_t ctx = {
         engine,
         grp,
@@ -1177,14 +1559,7 @@ int bishfpm_add_event_weighted(bishfpm_t *engine, const char *group_key,
             ? ((store_extension_t *)engine->store_config.extension)
                   ->descriptor.update_text
             : NULL};
-    /* filtering preserves canonical order. each update and its notification
-     * finish before the next candidate; callbacks can query this exact state */
-    const char *sub_items[BISHFPM_MAX_ITEMSET_ORDER];
-    double marginals[BISHFPM_MAX_ITEMSET_ORDER];
-    char pattern[BISHFPM_MAX_PATTERN_LEN];
-    for (size_t k = engine->cfg.min_itemset_order; k <= max_k; k++)
-      evaluate_combinations(&ctx, elevated, k, 0, 0, sub_items, marginals,
-                            pattern, 0);
+    evaluate_wide_candidates(&ctx, total_candidates);
     result = ctx.triggered_count;
   }
   if (engine->store_config.extension)
@@ -1223,11 +1598,11 @@ double bishfpm_group_rate(bishfpm_t *engine, const char *key, uint64_t now_ms) {
 double bishfpm_item_rate(bishfpm_t *engine, const char *key, const char *item,
                          uint64_t now_ms) {
   bishfpm_group_t *grp = find_group(engine, key, NULL);
-  return grp && item ? bishfpm_rate_table_query(
-                           grp->item_rates, item,
-                           effective_time(now_ms, grp->max_time_ms),
-                           engine->cfg.ewma_half_life_ms)
-                     : 0;
+  if (!grp || !item)
+    return 0.0;
+  uint64_t eff = effective_time(now_ms, grp->max_time_ms);
+  return facet_table_query(grp->facets, item, eff,
+                           engine->cfg.ewma_half_life_ms);
 }
 
 static bool query_pattern(const bishfpm_t *engine, const char *name,
@@ -1269,17 +1644,30 @@ double bishfpm_pattern_rate(bishfpm_t *engine, const char *key,
 static void prune_group(bishfpm_t *engine, bishfpm_group_t *group,
                         uint64_t now_ms, double min_rate, double gr) {
   uint64_t effective = effective_time(now_ms, group->max_time_ms);
+  double slow_half = effective_slow_half(&engine->cfg);
   group->max_time_ms = effective;
   group->group_rate.rate = gr;
   group->group_rate.last_time_ms = effective;
-  size_t ip = bishfpm_rate_table_prune(group->item_rates, effective,
-                                       engine->cfg.ewma_half_life_ms, min_rate);
+  if (slow_half > 0.0 && group->group_slow_rate.initialized) {
+    group->group_slow_rate.rate =
+        bishfpm_rate_query(&group->group_slow_rate, effective, slow_half);
+    group->group_slow_rate.last_time_ms = effective;
+  }
+  size_t ip =
+      facet_table_prune(group->facets, effective, engine->cfg.ewma_half_life_ms,
+                        slow_half, min_rate);
   engine->stats.items_pruned += ip;
   group->store.config->ops->prune(&group->store, effective, min_rate);
+  if (group->intersect)
+    intersect_prune(group->intersect, &group->store, effective);
   if (group->cooldown_count && effective >= group->cooldown_oldest_ms &&
       effective - group->cooldown_oldest_ms >= engine->cfg.trigger_cooldown_ms)
     cooldown_maintain(group, group->cooldown_cap, effective,
                       engine->cfg.trigger_cooldown_ms, true);
+}
+
+static size_t group_retained_items(const bishfpm_group_t *group) {
+  return facet_table_item_count(group->facets);
 }
 
 /* Budget exhaustion must not prevent group retirement. A denied compaction
@@ -1302,7 +1690,7 @@ static size_t prune_groups_in_place(bishfpm_t *engine, uint64_t now,
       i++;
       continue;
     }
-    engine->stats.items_pruned += group->item_rates->count;
+    engine->stats.items_pruned += group_retained_items(group);
     engine->stats.groups_pruned++;
     pressure_add(&engine->pressure, &group->pressure);
     free_group_resources(group);
@@ -1393,9 +1781,7 @@ size_t bishfpm_prune(bishfpm_t *engine, uint64_t now_ms, double min_rate) {
         effective_time(now_ms, engine->groups[i].max_time_ms),
         engine->cfg.ewma_half_life_ms);
     if (gr < min_rate) {
-      if (engine->groups[i].item_rates) {
-        engine->stats.items_pruned += engine->groups[i].item_rates->count;
-      }
+      engine->stats.items_pruned += group_retained_items(&engine->groups[i]);
       pressure_add(&engine->pressure, &engine->groups[i].pressure);
       free_group_resources(&engine->groups[i]);
       engine->stats.groups_pruned++;
@@ -1455,9 +1841,11 @@ int bishfpm_get_vocabulary_stats(const bishfpm_t *engine, const char *name,
   const bishfpm_group_t *g = find_group(engine, name, NULL);
   if (!g)
     return 0;
-  *out = (bishfpm_vocabulary_stats_t){
-      g->item_rates->count, engine->cfg.max_items_per_group,
-      engine->cfg.max_items_per_group - g->item_rates->count};
+  size_t retained = facet_table_item_count(g->facets);
+  size_t limit =
+      (size_t)engine->cfg.max_facets_per_group * engine->cfg.facet_capacity;
+  *out = (bishfpm_vocabulary_stats_t){retained, limit,
+                                      limit > retained ? limit - retained : 0};
   return 1;
 }
 
@@ -1487,9 +1875,9 @@ void bishfpm_get_stats(const bishfpm_t *engine, bishfpm_stats_t *out) {
   }
   *out = engine->stats;
   out->active_groups = engine->group_count;
-  out->memory_current_bytes = sizeof(*engine) +
-                              engine->group_cap * sizeof(*engine->groups) +
-                              workspace_bytes(engine->cfg.max_event_items);
+  out->memory_current_bytes =
+      sizeof(*engine) + engine->group_cap * sizeof(*engine->groups) +
+      workspace_bytes(&engine->cfg, engine->store_config.extension != NULL);
   if (engine->store_config.extension) {
     const store_extension_t *x = engine->store_config.extension;
     out->memory_current_bytes += sizeof(*x) + x->bytes;
@@ -1499,13 +1887,12 @@ void bishfpm_get_stats(const bishfpm_t *engine, bishfpm_stats_t *out) {
     if (!g->group_key)
       continue;
     out->memory_current_bytes +=
-        strlen(g->group_key) + 1 + sizeof(*g->item_rates) +
-        g->item_rates->capacity * sizeof(*g->item_rates->entries) +
+        strlen(g->group_key) + 1 +
         g->cooldown_cap *
-            (sizeof(bishfpm_cooldown_entry_t) + 2 * sizeof(uint32_t));
-    out->memory_current_bytes +=
+            (sizeof(bishfpm_cooldown_entry_t) + 2 * sizeof(uint32_t)) +
+        g->cooldown_str_cap + facet_table_current_bytes(g->facets) +
+        intersect_current_bytes(g->intersect) +
         g->store.config->ops->snapshot(&g->store).bytes;
-    out->memory_current_bytes += g->item_rates->key_bytes;
   }
 }
 
@@ -1519,7 +1906,6 @@ void bishfpm_get_rejection_stats(const bishfpm_t *engine,
                                      engine->rejected[REJECT_PATTERN_LENGTH],
                                      engine->rejected[REJECT_CANDIDATES],
                                      engine->rejected[REJECT_GROUPS],
-                                     engine->rejected[REJECT_MARGINALS],
                                      engine->rejected[REJECT_ALLOCATION]};
 }
 

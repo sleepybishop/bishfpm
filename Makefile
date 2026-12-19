@@ -13,6 +13,8 @@ CORE_OBJ = \
 	lib/itemset.o \
 	lib/topk.o \
 	lib/pairs.o \
+	lib/facet.o \
+	lib/intersect.o \
 	lib/store.o \
 	lib/store_plugin.o \
 	lib/heavykeeper.o \
@@ -40,14 +42,16 @@ TEST_UTILS = \
 	t/00util/test_store_plugin \
 	t/00util/test_heavykeeper \
 	t/00util/test_uss \
-	t/00util/test_wavingsketch
+	t/00util/test_wavingsketch \
+	t/00util/test_wide
 
 BENCH = \
 	t/00util/bench \
 	t/00util/bench_stores \
 	t/00util/bench_cooldown \
 	t/00util/bench_general \
-	t/00util/bench_engines
+	t/00util/bench_engines \
+	t/00util/bench_wide
 
 EXAMPLES = \
 	examples/stream_tsv \

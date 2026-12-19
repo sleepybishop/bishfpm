@@ -27,10 +27,12 @@ static void stream(unsigned fss, unsigned dynamic, unsigned fallback) {
   bishfpm_config_t c;
   bishfpm_config_default(&c);
   c.max_groups = 2;
-  c.max_items_per_group = c.max_event_items = 16;
+  c.max_event_items = 16;
   c.topk_k = 1;
   c.ewma_half_life_ms = 1000;
   c.item_rate_threshold = c.item_share_threshold = 0;
+  c.surge_mode = BISHFPM_SURGE_NONE;
+  c.intersection_capacity = 0;
   c.min_itemset_order = c.max_itemset_order = 2;
   c.min_pattern_rate = 100000;
   c.max_memory_bytes = 256U << 20;
