@@ -3,7 +3,7 @@ use warnings;
 use Test::More;
 use t::Util;
 for my $mode (0, 1) {
-  for my $kind (0 .. 4) {
+  for my $kind (0 .. 1) {
     my ($err, $direct, $status) = run_prog("./t/00util/bench_engines $kind 3000 trace $mode 0");
     is $status, 0, "direct kind=$kind mode=$mode succeeds";
     is $err, "", "direct trace has no diagnostics";

@@ -87,12 +87,6 @@ static void stream(unsigned fss, unsigned dynamic, unsigned fallback) {
   assert(!bishfpm_get_pattern_pressure(e, NULL, NULL));
   assert(!memcmp(saved, &p, sizeof(p)));
   bishfpm_free(e);
-
-  bishfpm_pair_options_t pairs = {BISHFPM_PAIR_SS, 1, 0, 0};
-  e = bishfpm_create_pairs(&c, &pairs);
-  assert(e && !bishfpm_get_pattern_pressure(e, NULL, &p));
-  assert(!memcmp(saved, &p, sizeof(p)));
-  bishfpm_free(e);
 }
 
 static void rejected_store_updates(void) {

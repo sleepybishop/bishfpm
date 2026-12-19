@@ -102,42 +102,8 @@ typedef struct {
 #define PLUGIN_HALF_LIFE(s) ((s)->config->half_life_ms)
 #endif
 #ifndef PLUGIN_SLOT_T
-#ifdef BISHFPM_USS_PAIR64
-#define PLUGIN_SLOT_T uint32_t
-#else
 #define PLUGIN_SLOT_T plugin_text_slot_t
 #endif
-#endif
-#ifdef BISHFPM_USS_PAIR64
-typedef uint64_t plugin_key_t;
-typedef PLUGIN_SLOT_T plugin_slot_t; /* zero empty; otherwise heap index + 1 */
-static inline void copy_entry(PLUGIN_ENTRY_T *dst, const PLUGIN_ENTRY_T *src) {
-  *dst = *src;
-}
-static inline uint64_t entry_hash(const PLUGIN_ENTRY_T *e) {
-  uint64_t key = e->key;
-  return bishfpm_splitmix64(&key);
-}
-static inline bool entry_matches(const PLUGIN_ENTRY_T *e, plugin_key_t key,
-                                 size_t length) {
-  (void)length;
-  return e->key == key;
-}
-static inline void entry_identity(PLUGIN_ENTRY_T *e, plugin_key_t key,
-                                  size_t length, uint64_t hash) {
-  (void)length;
-  (void)hash;
-  e->key = key;
-}
-static inline bool slot_occupied(const plugin_slot_t *s) { return *s != 0; }
-static inline uint32_t slot_index(const plugin_slot_t *s) { return *s - 1; }
-static inline void slot_index_set(plugin_slot_t *s, uint32_t index) {
-  *s = index + 1;
-}
-static inline uint64_t slot_hash(const PLUGIN_STORE_T *s, size_t slot) {
-  return entry_hash(&s->heap[slot_index(&s->slot_map[slot])]);
-}
-#else
 typedef const char *plugin_key_t;
 typedef PLUGIN_SLOT_T plugin_slot_t;
 static inline void copy_entry(PLUGIN_ENTRY_T *dst, const PLUGIN_ENTRY_T *src) {
@@ -165,7 +131,6 @@ static inline void slot_index_set(plugin_slot_t *s, uint32_t index) {
 static inline uint64_t slot_hash(const PLUGIN_STORE_T *s, size_t slot) {
   return s->slot_map[slot].hash;
 }
-#endif
 
 static int slot_map_find(const PLUGIN_STORE_T *s, plugin_key_t key,
                          size_t length, uint64_t hash, uint32_t *out_idx) {
@@ -174,10 +139,8 @@ static int slot_map_find(const PLUGIN_STORE_T *s, plugin_key_t key,
     size_t slot = (hash + i) & mask;
     if (!slot_occupied(&s->slot_map[slot]))
       return 0;
-#ifndef BISHFPM_USS_PAIR64
     if (s->slot_map[slot].hash != hash)
       continue;
-#endif
     uint32_t index = slot_index(&s->slot_map[slot]);
     if (entry_matches(&s->heap[index], key, length)) {
       if (out_idx)
@@ -192,10 +155,8 @@ static void slot_map_set(PLUGIN_STORE_T *s, uint64_t hash, uint32_t index) {
   for (size_t i = 0; i < slots; i++) {
     size_t slot = (hash + i) & mask;
     if (!slot_occupied(&s->slot_map[slot])) {
-#ifndef BISHFPM_USS_PAIR64
       s->slot_map[slot].hash = hash;
       s->slot_map[slot].occupied = true;
-#endif
       slot_index_set(&s->slot_map[slot], index);
       return;
     }

@@ -152,55 +152,16 @@ bishfpm_t *bishfpm_create_with_options(const bishfpm_config_t *,
  * failure. Existing constructors use conservative memory mode.
  * bishfpm_create(NULL) uses defaults. */
 bishfpm_t *bishfpm_create(const bishfpm_config_t *cfg);
-/* Opt-in numeric pair backends; cfg must have min/max itemset order 2.
- * IDs persist for a group's lifetime: marginal keys are retained across prune.
- * capacity bounds pair identities independently of topk_k (notification state).
- * THRESHOLD requires disabled marginal gates. In surviving groups it only
- * forgets patterns whose upper bound <= forget_below; saturation rejects the
- * whole event before count mutation. No offline prepass or future vocabulary
- * is used. A zero forgetting floor uses compact exact counts and reclaims
- * only counts that decay to zero. */
-typedef enum {
-  BISHFPM_PAIR_SS = 0,
-  BISHFPM_PAIR_THRESHOLD = 1,
-  BISHFPM_PAIR_FSS =
-      2 /* experimental filtered SpaceSaving with decayed buckets */
-} bishfpm_pair_store_t;
-typedef struct {
-  bishfpm_pair_store_t store;
-  uint32_t capacity;     /* 1..2^28 pairs, subject to the memory budget */
-  uint32_t sketch_width; /* FSS bucket count, 1..2^24; zero for SS/threshold */
-  double forget_below;   /* finite, nonnegative bounded-prune cutoff;
-                            threshold also uses it on ingestion */
-} bishfpm_pair_options_t;
-bishfpm_t *bishfpm_create_pairs(const bishfpm_config_t *,
-                                const bishfpm_pair_options_t *);
-
-/* Pair selection stays in pair_options; engine options must select SS with
- * sketch_width zero here, and may select either memory mode. */
-bishfpm_t *bishfpm_create_pairs_with_options(const bishfpm_config_t *,
-                                             const bishfpm_pair_options_t *,
-                                             const bishfpm_options_t *);
 
 typedef struct {
   double lower, upper;
   int resident;
   int known; /* 0: no certified interval */
 } bishfpm_count_bounds_t;
-/* Returns 1 for a valid query, including absent keys. Threshold/FSS absence has
- * lower=0, upper=the decayed absent-history bound (including general FSS).
- * Invalid queries return 0.
- * Bounds cover evaluated candidates; disable both marginal gates for full
- * transaction support. */
+/* returns 1 for a valid query, including absent keys; FSS absence has lower=0,
+ * upper=the decayed absent-history bound; invalid queries return 0 */
 int bishfpm_pattern_bounds(bishfpm_t *, const char *group, const char *pattern,
                            uint64_t now_ms, bishfpm_count_bounds_t *);
-typedef struct {
-  uint64_t capacity_rejections;
-  uint64_t patterns_forgotten;
-  size_t resident_pairs;
-  size_t store_bytes;
-} bishfpm_pair_stats_t;
-void bishfpm_get_pair_stats(const bishfpm_t *, bishfpm_pair_stats_t *);
 
 void bishfpm_free(bishfpm_t *engine);
 
@@ -232,36 +193,18 @@ double bishfpm_item_rate(bishfpm_t *engine, const char *group_key,
 double bishfpm_pattern_rate(bishfpm_t *engine, const char *group_key,
                             const char *pattern, uint64_t now_ms);
 
-/* Numeric pair engines: forget at most max_pairs weak candidates in the named
- * group, using options.forget_below. SS/FSS remove upper counts strictly below
- * the cutoff; threshold also removes equal counts. Leaves groups and marginal
- * identities/counts intact; returns the number forgotten. Missing groups,
- * general-itemset stores, zero budget and reentrant calls are no-ops.
- * Timestamps advance the group clock; late input is discounted. Bounds
- * removals, not wall-clock time: hash probes, scans and heap movement vary in
- * cost. Threshold ingestion may still bulk-prune to reserve capacity for a
- * complete event. */
-size_t bishfpm_prune_pairs(bishfpm_t *, const char *group_key, uint64_t now_ms,
-                           size_t max_pairs);
-
-/* Full maintenance: remove groups and marginal counts strictly below min_rate.
- * Numeric marginal identities remain in surviving groups. SS/FSS patterns are
- * removed when their upper counts are < min_rate; threshold pairs use
- * upper <= min(min_rate, options.forget_below). Removing a group discards all
- * its state regardless of pattern cutoffs. Successful maintenance advances
- * surviving group clocks, clamping late timestamps to their watermarks.
- * Returns groups removed, not items or patterns; zero can still mean those
- * were pruned. Nonfinite/nonpositive min_rate and reentrant calls are no-ops.
- */
+/* Full maintenance: remove groups, marginal counts, and SS/FSS patterns
+ * strictly below min_rate. Removing a group discards all its state regardless
+ * of pattern cutoffs. Successful maintenance advances surviving group clocks,
+ * clamping late timestamps to their watermarks. Returns groups removed, not
+ * items or patterns; zero can still mean those were pruned.
+ * Nonfinite/nonpositive min_rate and reentrant calls are no-ops. */
 size_t bishfpm_prune(bishfpm_t *engine, uint64_t now_ms, double min_rate);
 
 typedef struct {
   size_t retained_items, item_limit, remaining_items;
-  int lifetime_retention; /* numeric dictionaries keep IDs until group removal
-                           */
 } bishfpm_vocabulary_stats_t;
-/* Read-only; returns 1 for an existing group. Missing/invalid input returns 0
- * without changing output. Retained includes dormant numeric identities. */
+/* read-only; returns 1 for an existing group; missing/invalid returns 0 */
 int bishfpm_get_vocabulary_stats(const bishfpm_t *, const char *group,
                                  bishfpm_vocabulary_stats_t *);
 

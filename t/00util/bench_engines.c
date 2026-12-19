@@ -53,14 +53,14 @@ int main(int argc, char **argv) {
   size_t n = argc > 2 ? (size_t)strtoull(argv[2], NULL, 10) : 30000;
   int trace = argc > 3 && strcmp(argv[3], "trace") == 0;
   int dynamic = argc > 4 ? atoi(argv[4]) : 0;
-  assert(kind < 5 && n > 0);
+  assert(kind < 2 && n > 0);
   bishfpm_config_t c;
   bishfpm_config_default(&c);
   c.topk_k = 64;
   c.max_groups = 4;
   c.max_items_per_group = 128;
   c.max_event_items = 16;
-  c.max_itemset_order = kind < 2 ? 3 : 2;
+  c.max_itemset_order = 3;
   c.item_rate_threshold = c.item_share_threshold = 0;
   c.min_pattern_rate = .25;
   c.promotion_fraction = .01;
@@ -71,29 +71,20 @@ int main(int argc, char **argv) {
   bishfpm_options_default(&o);
   o.memory_mode =
       dynamic ? BISHFPM_MEMORY_DYNAMIC : BISHFPM_MEMORY_CONSERVATIVE;
-  bishfpm_pair_options_t p = {BISHFPM_PAIR_SS, 64, 0, .1};
   if (kind == 1) {
     o.store = BISHFPM_STORE_FSS;
     o.sketch_width = 97;
   }
-  if (kind == 3)
-    p.store = BISHFPM_PAIR_THRESHOLD;
-  if (kind == 4) {
-    p.store = BISHFPM_PAIR_FSS;
-    p.sketch_width = 97;
-  }
-  active = kind < 2 ? bishfpm_create_with_options(&c, &o)
-                    : bishfpm_create_pairs_with_options(&c, &p, &o);
+  active = bishfpm_create_with_options(&c, &o);
 #ifndef BENCH_LEGACY
   if (argc > 5 && atoi(argv[5])) {
     bishfpm_free(active);
-    twin_options_t twin = {kind, 64, kind == 1 || kind == 4 ? 97 : 0, .1};
+    twin_options_t twin = {kind, 64, kind == 1 ? 97 : 0, .1};
     bishfpm_store_engine_options_t extension;
     bishfpm_store_engine_options_default(&extension);
     extension.memory_mode = o.memory_mode;
-    active = bishfpm_create_with_store(
-        &c, &extension, kind < 2 ? &twin_text_store : &twin_pair_store, &twin,
-        sizeof(twin));
+    active = bishfpm_create_with_store(&c, &extension, &twin_text_store, &twin,
+                                       sizeof(twin));
   }
 #endif
   assert(active);
@@ -125,8 +116,6 @@ int main(int argc, char **argv) {
       }
       if (e % 71 == 0) {
         size_t removed = bishfpm_prune(active, now, .3);
-        mix(&removed, sizeof(removed));
-        removed = bishfpm_prune_pairs(active, "h", now, 3);
         mix(&removed, sizeof(removed));
       }
     }

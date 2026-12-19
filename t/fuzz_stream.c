@@ -18,7 +18,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   if (!size)
     return 0;
   unsigned selector = *data++;
-  unsigned store = selector % 10;
+  unsigned store = selector % 6;
   size--;
   bishfpm_config_t c;
   bishfpm_config_default(&c);
@@ -39,7 +39,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     c.max_memory_bytes = 64U << 10;
   }
   bishfpm_t *e;
-  if (store == 9) {
+  if (store == 5) {
     bishfpm_wavingsketch_options_t settings = {3, 2};
     bishfpm_store_engine_options_t options;
     bishfpm_store_engine_options_default(&options);
@@ -47,7 +47,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     options.notification_capacity = c.topk_k;
     e = bishfpm_create_with_store(&c, &options, &bishfpm_wavingsketch_store,
                                   &settings, sizeof(settings));
-  } else if (store == 8) {
+  } else if (store == 4) {
     bishfpm_uss_options_t settings = {8, selector};
     bishfpm_store_engine_options_t options;
     bishfpm_store_engine_options_default(&options);
@@ -55,7 +55,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     options.notification_capacity = c.topk_k;
     e = bishfpm_create_with_store(&c, &options, &bishfpm_uss_store, &settings,
                                   sizeof(settings));
-  } else if (store == 7) {
+  } else if (store == 3) {
     bishfpm_heavykeeper_options_t settings = {8, 1, 3, .95};
     bishfpm_store_engine_options_t options;
     bishfpm_store_engine_options_default(&options);
@@ -63,25 +63,14 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     options.notification_capacity = c.topk_k;
     e = bishfpm_create_with_store(&c, &options, &bishfpm_heavykeeper_store,
                                   &settings, sizeof(settings));
-  } else if (store >= 5) {
-    if (store == 6)
-      c.min_itemset_order = c.max_itemset_order = 2;
-    exact_store_options_t backend = {
-        16, store == 5 ? BISHFPM_STORE_TEXT : BISHFPM_STORE_PAIR64, "fuzz"};
+  } else if (store == 2) {
+    exact_store_options_t backend = {16, BISHFPM_STORE_TEXT, "fuzz"};
     bishfpm_store_engine_options_t options;
     bishfpm_store_engine_options_default(&options);
     options.memory_mode = engine_options.memory_mode;
     options.notification_capacity = c.topk_k;
-    e = bishfpm_create_with_store(
-        &c, &options, store == 5 ? &exact_text_store : &exact_pair_store,
-        &backend, sizeof(backend));
-  } else if (store >= 2) {
-    c.min_itemset_order = c.max_itemset_order = 2;
-    bishfpm_pair_options_t options = {store == 2   ? BISHFPM_PAIR_SS
-                                      : store == 3 ? BISHFPM_PAIR_THRESHOLD
-                                                   : BISHFPM_PAIR_FSS,
-                                      16, store == 4 ? 64 : 0, .01};
-    e = bishfpm_create_pairs_with_options(&c, &options, &engine_options);
+    e = bishfpm_create_with_store(&c, &options, &exact_text_store, &backend,
+                                  sizeof(backend));
   } else {
     if (store == 1) {
       engine_options.store = BISHFPM_STORE_FSS;
@@ -91,7 +80,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   }
   if (!e)
     return 0;
-  int heuristic = store >= 7;
+  int heuristic = store >= 3;
   uint64_t t = 0;
   while (size >= 4) {
     unsigned op = data[0], n = data[1] % 9, w = data[2];
@@ -112,9 +101,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     }
     const char *group = (op & 1) ? "a" : "b";
     uint64_t event_time = (op & 2) ? t / 2 : t;
-    if (store >= 2 && (op & 8))
-      bishfpm_prune_pairs(e, group, event_time, 1 + op % 16);
-    else if (op & 4)
+    if (op & 4)
       bishfpm_prune(e, event_time, .01);
     else
       bishfpm_add_event_weighted(e, group, event_time, items, n, w, alert,

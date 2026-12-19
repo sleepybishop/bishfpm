@@ -11,12 +11,10 @@ static bishfpm_config_t config(void) {
   c.min_pattern_rate = 0;
   return c;
 }
-static bishfpm_t *create(bishfpm_config_t *c, unsigned rep, int dynamic,
-                         unsigned capacity) {
-  exact_store_options_t s = {capacity, rep, "owned configuration"};
-  return create_with_options(rep == BISHFPM_STORE_TEXT ? &exact_text_store
-                                                       : &exact_pair_store,
-                             c, &s, sizeof(s), dynamic);
+static bishfpm_t *create(bishfpm_config_t *c, int dynamic, unsigned capacity) {
+  exact_store_options_t s = {capacity, BISHFPM_STORE_TEXT,
+                             "owned configuration"};
+  return create_with_options(&exact_text_store, c, &s, sizeof(s), dynamic);
 }
 static void check_count(bishfpm_t *e, const char *p, uint64_t time,
                         long double expected) {
@@ -37,13 +35,13 @@ static void accounting(bishfpm_t *e) {
   if (m.mode == BISHFPM_MEMORY_DYNAMIC)
     assert(m.current_bytes <= m.peak_bytes && m.peak_bytes <= m.limit_bytes);
 }
-static void failures(unsigned rep, int dynamic) {
+static void failures(int dynamic) {
   bishfpm_config_t c = config();
   unsigned constructor_failures = 0, event_failures = 0;
   for (long fault = 0; fault < 16; fault++) {
     calls = 0;
     fail_at = fault;
-    bishfpm_t *e = create(&c, rep, dynamic, 16);
+    bishfpm_t *e = create(&c, dynamic, 16);
     fail_at = -1;
     if (!e) {
       constructor_failures++;
@@ -53,9 +51,9 @@ static void failures(unsigned rep, int dynamic) {
     accounting(e);
     bishfpm_free(e);
   }
-  assert(constructor_failures >= 9);
+  assert(constructor_failures >= 8);
   for (long fault = 0; fault < 20; fault++) {
-    bishfpm_t *e = create(&c, rep, dynamic, 16);
+    bishfpm_t *e = create(&c, dynamic, 16);
     assert(e);
     calls = 0;
     fail_at = fault;
@@ -82,7 +80,7 @@ static void failures(unsigned rep, int dynamic) {
   /* existing group: prepare succeeds, then marginal limit forces cancellation
    */
   c.max_items_per_group = 2;
-  bishfpm_t *e = create(&c, rep, dynamic, 16);
+  bishfpm_t *e = create(&c, dynamic, 16);
   assert(e);
   assert(bishfpm_add_event(e, "g", 0, ab, 2, NULL, NULL) == 1);
   assert(bishfpm_add_event(e, "g", 2000, abc, 3, NULL, NULL) == -1);
@@ -97,9 +95,9 @@ static void failures(unsigned rep, int dynamic) {
   accounting(e);
   bishfpm_free(e);
 }
-static void capacity_and_empty(unsigned rep, int dynamic) {
+static void capacity_and_empty(int dynamic) {
   bishfpm_config_t c = config();
-  bishfpm_t *e = create(&c, rep, dynamic, 1);
+  bishfpm_t *e = create(&c, dynamic, 1);
   assert(e);
   assert(bishfpm_add_event(e, "g", 0, ab, 2, NULL, NULL) == 1);
   assert(bishfpm_add_event(e, "g", 2000, abc, 3, NULL, NULL) == -1);
@@ -107,7 +105,6 @@ static void capacity_and_empty(unsigned rep, int dynamic) {
   check_count(e, patterns[0], 0, 1);
   assert(bishfpm_add_event(e, "g", 0, ab, 2, NULL, NULL) == 1);
   check_count(e, patterns[0], 0, 2);
-  assert(bishfpm_prune_pairs(e, "g", 1000, 1) == 0);
   bishfpm_pattern_pressure_t pressure;
   assert(!bishfpm_get_pattern_pressure(e, "g", &pressure));
   assert(bishfpm_prune(e, 1000, .01) == 0);
@@ -118,7 +115,7 @@ static void capacity_and_empty(unsigned rep, int dynamic) {
   accounting(e);
   bishfpm_free(e);
   /* gate-empty event still commits and finishes its token */
-  e = create(&c, rep, dynamic, 4);
+  e = create(&c, dynamic, 4);
   assert(e);
   assert(bishfpm_add_event(e, "g", 2000000, ab, 2, NULL, NULL) == 1);
   assert(bishfpm_add_event(e, "g", 0, abc, 3, NULL, NULL) >= 0);
@@ -126,7 +123,7 @@ static void capacity_and_empty(unsigned rep, int dynamic) {
   check_count(e, patterns[1], 2000000, 0);
   bishfpm_free(e);
   c.item_rate_threshold = c.min_pattern_rate = 100;
-  e = create(&c, rep, dynamic, 4);
+  e = create(&c, dynamic, 4);
   assert(e);
   assert(bishfpm_add_event(e, "g", 0, abc, 3, NULL, NULL) == 0);
   bishfpm_store_snapshot_t snap;
@@ -135,11 +132,11 @@ static void capacity_and_empty(unsigned rep, int dynamic) {
          snap.diagnostic[2] == 1 && snap.diagnostic[3] == 1);
   bishfpm_free(e);
 }
-static void underflow_decay(unsigned rep, int dynamic) {
+static void underflow_decay(int dynamic) {
   bishfpm_config_t c = config();
   c.ewma_half_life_ms = 1;
   c.min_lift = 0;
-  bishfpm_t *e = create(&c, rep, dynamic, 1);
+  bishfpm_t *e = create(&c, dynamic, 1);
   assert(e);
   assert(bishfpm_add_event_weighted(e, "g", 0, ab, 2, UINT32_MAX, NULL, NULL) >=
          0);
@@ -181,7 +178,7 @@ static void budget_caps(void) {
   unsigned denied = 0, accepted = 0;
   for (size_t limit = 8192; limit <= 262144; limit += 512) {
     c.max_memory_bytes = limit;
-    bishfpm_t *e = create(&c, BISHFPM_STORE_TEXT, 1, 16);
+    bishfpm_t *e = create(&c, 1, 16);
     if (!e)
       continue;
     int result = bishfpm_add_event(e, "g", 0, abc, 3, NULL, NULL);
@@ -208,7 +205,7 @@ static void descriptors(void) {
   exact_store_options_t raw = {4, BISHFPM_STORE_TEXT, "name"};
   bishfpm_store_engine_options_t o;
   bishfpm_store_engine_options_default(&o);
-  for (unsigned i = 0; i < 12; i++) {
+  for (unsigned i = 0; i < 11; i++) {
     bishfpm_store_descriptor_t d = exact_text_store;
     switch (i) {
     case 0:
@@ -244,15 +241,12 @@ static void descriptors(void) {
     case 10:
       d.reserved0 = 1;
       break;
-    case 11:
-      d.capabilities |= BISHFPM_STORE_STABLE_IDS;
-      break;
     }
     assert(!bishfpm_create_with_store(&c, &o, &d, &raw, sizeof(raw)));
   }
   struct {
     uint32_t version, size;
-  } short_d = {1, sizeof(short_d)};
+  } short_d = {BISHFPM_STORE_ABI_V2, sizeof(short_d)};
   assert(!bishfpm_create_with_store(
       &c, &o, (const bishfpm_store_descriptor_t *)&short_d, &raw, sizeof(raw)));
   o.struct_size = 8;
@@ -279,19 +273,6 @@ static void descriptors(void) {
   assert(invalid_bounds);
   assert(bishfpm_add_event(invalid_bounds, "g", 0, ab, 2, NULL, NULL) == 0);
   bishfpm_free(invalid_bounds);
-  /* mandatory v1 prefix is valid without the optional bounded-prune tail */
-  union {
-    max_align_t align;
-    unsigned char data[BISHFPM_STORE_DESCRIPTOR_V1_SIZE];
-  } prefix;
-  bishfpm_store_descriptor_t short_valid = exact_text_store;
-  short_valid.struct_size = sizeof(prefix.data);
-  memcpy(prefix.data, &short_valid, sizeof(prefix.data));
-  bishfpm_t *prefix_engine = bishfpm_create_with_store(
-      &c, &o, (const bishfpm_store_descriptor_t *)prefix.data, &raw,
-      sizeof(raw));
-  assert(prefix_engine);
-  bishfpm_free(prefix_engine);
   struct {
     bishfpm_store_descriptor_t d;
     uint64_t tail;
@@ -314,7 +295,7 @@ static void descriptors(void) {
     bishfpm_store_description_t d;
     uint64_t tail;
   } desc = {0};
-  desc.d.abi_version = 1;
+  desc.d.abi_version = BISHFPM_STORE_ABI_V2;
   desc.d.struct_size = sizeof(desc);
   desc.tail = UINT64_MAX;
   assert(bishfpm_get_store_description(e, &desc.d));
@@ -360,12 +341,11 @@ static void oracle_callback(const char *group, const bishfpm_trigger_t *t,
                 oracle.counts[oracle.candidates[i]]);
   }
 }
-static void oracle_test(unsigned rep, int dynamic) {
+static void oracle_test(int dynamic) {
   bishfpm_config_t c = config();
-  if (rep == BISHFPM_STORE_TEXT)
-    c.max_itemset_order = 3;
+  c.max_itemset_order = 3;
   memset(&oracle, 0, sizeof(oracle));
-  oracle.engine = create(&c, rep, dynamic, 64);
+  oracle.engine = create(&c, dynamic, 64);
   assert(oracle.engine);
   uint64_t last = 0;
   for (unsigned e = 0; e < 200; e++) {
@@ -524,12 +504,11 @@ int main(void) {
   evidence_policy();
   descriptors();
   budget_caps();
-  for (unsigned rep = BISHFPM_STORE_TEXT; rep <= BISHFPM_STORE_PAIR64; rep++)
-    for (int dynamic = 0; dynamic < 2; dynamic++) {
-      failures(rep, dynamic);
-      capacity_and_empty(rep, dynamic);
-      underflow_decay(rep, dynamic);
-      oracle_test(rep, dynamic);
-    }
+  for (int dynamic = 0; dynamic < 2; dynamic++) {
+    failures(dynamic);
+    capacity_and_empty(dynamic);
+    underflow_decay(dynamic);
+    oracle_test(dynamic);
+  }
   puts("test_store_plugin passed.");
 }

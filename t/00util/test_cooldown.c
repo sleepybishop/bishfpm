@@ -6,7 +6,6 @@
 
 static size_t rebuild_allocations;
 static int fail_rebuild;
-static int numeric_mode;
 static void *tracked_calloc(size_t n, size_t size, const char *function) {
   if (!strcmp(function, "cooldown_maintain")) {
     rebuild_allocations++;
@@ -22,11 +21,10 @@ static void *tracked_calloc(size_t n, size_t size, const char *function) {
 static bishfpm_group_t group(size_t capacity) {
   bishfpm_group_t g = {0};
   static const store_config_t text_config = {.ops = &store_text_ops};
-  static const store_config_t pair_config = {.ops = &store_pair_ops};
-  g.store.config = numeric_mode ? &pair_config : &text_config;
+  g.store.config = &text_config;
   g.cooldown_cap = capacity;
-  g.cooldowns = calloc(capacity, cooldown_entry_size(numeric_mode != 0) +
-                                     2 * sizeof(uint32_t));
+  g.cooldowns =
+      calloc(capacity, sizeof(bishfpm_cooldown_entry_t) + 2 * sizeof(uint32_t));
   assert(g.cooldowns);
   return g;
 }
@@ -35,11 +33,7 @@ static int update_hashed(bishfpm_group_t *g, unsigned id, uint64_t hash,
   char pattern[32];
   snprintf(pattern, sizeof(pattern), "pattern%u", id);
   *saturated = false;
-  uint64_t key = ((uint64_t)id << 32) | (id + 1);
-  const void *identity =
-      numeric_mode ? (const void *)&key : (const void *)pattern;
-  return check_and_update_cooldown(g, hash, identity, numeric_mode ? 2 : 1, now,
-                                   100, saturated);
+  return check_and_update_cooldown(g, hash, pattern, 1, now, 100, saturated);
 }
 static int update(bishfpm_group_t *g, unsigned id, uint64_t now,
                   bool *saturated) {
@@ -178,28 +172,6 @@ static void memory_accounting(void) {
   cfg.topk_k = 4;
   cfg.max_memory_bytes = 128U << 20;
   assert(!bishfpm_create(&cfg));
-  const char *items[] = {"a", "b", "c", "d", "e", "f",
-                         "g", "h", "i", "j", "k", "l"};
-  for (int kind = BISHFPM_PAIR_SS; kind <= BISHFPM_PAIR_FSS; kind++) {
-    bishfpm_pair_options_t pairs = {kind, 128,
-                                    kind == BISHFPM_PAIR_FSS ? 17 : 0, 0};
-    bishfpm_t *e = bishfpm_create_pairs(&cfg, &pairs);
-    assert(e);
-    assert(bishfpm_add_event(e, "g", 1000, items, 12, NULL, NULL) == 66);
-    bishfpm_group_t *g = find_group(e, "g", NULL);
-    size_t slots_before = g->cooldown_cap;
-    bishfpm_stats_t before, after;
-    bishfpm_get_stats(e, &before);
-    assert(bishfpm_add_event(e, "g", 1100, items, 12, NULL, NULL) == 66);
-    bishfpm_get_stats(e, &after);
-    size_t slots_after = g->cooldown_cap;
-    assert(after.memory_current_bytes - before.memory_current_bytes ==
-           (slots_after - slots_before) *
-               (sizeof(pair_cooldown_t) + 2 * sizeof(uint32_t)));
-    assert(after.memory_current_bytes <= after.memory_bound_bytes &&
-           after.memory_bound_bytes <= cfg.max_memory_bytes);
-    bishfpm_free(e);
-  }
 }
 static void subsumption_probe_equivalence(void) {
   const char *patterns[] = {"a\037b", "a\037c", "b\037c", "d\037e", "a\037bb"};
@@ -260,13 +232,11 @@ int main(void) {
   subsumption_probe_equivalence();
   memory_accounting();
   prune_cooldowns();
-  for (numeric_mode = 0; numeric_mode <= 1; numeric_mode++) {
-    reuse_and_saturation();
-    stale_expiry_hint();
-    full_stale_expiry_hint();
-    allocation_failure();
-    identity_collisions();
-    fallback_hint_and_probe_chains();
-  }
+  reuse_and_saturation();
+  stale_expiry_hint();
+  full_stale_expiry_hint();
+  allocation_failure();
+  identity_collisions();
+  fallback_hint_and_probe_chains();
   puts("test_cooldown passed.");
 }

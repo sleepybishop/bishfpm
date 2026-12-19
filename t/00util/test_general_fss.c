@@ -104,10 +104,6 @@ static void lifecycle(void) {
   options.store = BISHFPM_STORE_FSS;
   cfg.max_memory_bytes = 1;
   assert(!bishfpm_create_with_options(&cfg, &options));
-  cfg.max_memory_bytes = 1U << 20;
-  cfg.min_itemset_order = cfg.max_itemset_order = 2;
-  bishfpm_pair_options_t pairs = {BISHFPM_PAIR_SS, 8, 0, 0};
-  assert(!bishfpm_create_pairs_with_options(&cfg, &pairs, &options));
 
   assert(!bishfpm_topk_new_fss(4, 1000, 0, 0));
   assert(!bishfpm_topk_new_fss(4, 1000, (1U << 24) + 1, 0));

@@ -18,10 +18,6 @@ typedef struct {
 } bishfpm_uss_options_t;
 void bishfpm_uss_options_default(bishfpm_uss_options_t *);
 extern const bishfpm_store_descriptor_t bishfpm_uss_store;
-/* Packed group-local pair IDs, orders exactly 2. Same options and USS/evidence
- * semantics as the text descriptor; 32-byte residents and 32-bit index slots.
- * UINT64_MAX is reserved for missing identities and cannot become resident. */
-extern const bishfpm_store_descriptor_t bishfpm_uss_pair_store;
 #ifdef __cplusplus
 }
 #endif

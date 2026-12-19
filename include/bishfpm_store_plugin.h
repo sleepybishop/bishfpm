@@ -5,19 +5,17 @@
 extern "C" {
 #endif
 
-/* trusted synchronous in-process stores; all structs have an exact v1 prefix,
+/* trusted synchronous in-process stores; all structs have an exact v2 prefix,
  * larger structs are accepted, and unknown trailing bytes are ignored; ABI
  * major and reserved fields in the known prefix must match; inputs are borrowed
  * only during a call while the engine copies the descriptor and clones config;
  * failed clone/create operations unwind all their own partial allocations;
  * successful create returns a non-NULL state; function code must remain loaded
  * until bishfpm_free; see docs/STORE_PLUGINS.md */
-#define BISHFPM_STORE_ABI_V1 1U
+#define BISHFPM_STORE_ABI_V2 2U
 #define BISHFPM_STORE_TEXT 1U
-#define BISHFPM_STORE_PAIR64 2U
 #define BISHFPM_STORE_RESIDENT_BOUNDS UINT64_C(1)
 #define BISHFPM_STORE_ABSENT_BOUNDS UINT64_C(2)
-#define BISHFPM_STORE_STABLE_IDS UINT64_C(4)
 /* Mutually exclusive with RESIDENT_BOUNDS/ABSENT_BOUNDS. Passing an estimate
  * descriptor to create_with_store explicitly opts into heuristic alerts.
  * known must be zero, lower zero (unless ALERT_EVIDENCE is set), and upper
@@ -83,7 +81,6 @@ typedef struct {
 typedef struct {
   const char *const *items; /* canonical sorted unique items, before gating */
   const size_t *lengths;
-  const uint32_t *ids; /* provisional group-local IDs, PAIR64 only */
   size_t count;
   uint64_t time_ms;
   double weight;
@@ -119,22 +116,12 @@ typedef struct {
   void (*finish_event)(void *, void *);
   bishfpm_store_count_t (*update_text)(void *, const char *, size_t, uint64_t,
                                        double, uint64_t);
-  bishfpm_store_count_t (*update_pair)(void *, uint64_t, uint64_t, double,
-                                       uint64_t);
   bishfpm_store_count_t (*query_text)(const void *, const char *, size_t,
                                       uint64_t, uint64_t);
-  /* missing dictionary identity: key UINT64_MAX, hash zero; this reserved key
-   * cannot be resident; return the backend's certified/unknown absent interval
-   */
-  bishfpm_store_count_t (*query_pair)(const void *, uint64_t, uint64_t,
-                                      uint64_t);
   size_t (*prune)(void *, uint64_t, double);
   void (*snapshot)(const void *, bishfpm_store_snapshot_t *);
-  /* optional tail; short v1 descriptors end immediately before this field */
-  size_t (*prune_bounded)(void *, uint64_t, size_t);
 } bishfpm_store_descriptor_t;
-#define BISHFPM_STORE_DESCRIPTOR_V1_SIZE                                       \
-  offsetof(bishfpm_store_descriptor_t, prune_bounded)
+#define BISHFPM_STORE_DESCRIPTOR_V2_SIZE sizeof(bishfpm_store_descriptor_t)
 
 bishfpm_t *bishfpm_create_with_store(const bishfpm_config_t *,
                                      const bishfpm_store_engine_options_t *,

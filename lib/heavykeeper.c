@@ -254,7 +254,7 @@ static void snapshot(const void *raw, bishfpm_store_snapshot_t *out) {
                                     {c->options.depth, c->options.width, 0, 0}};
 }
 const bishfpm_store_descriptor_t bishfpm_heavykeeper_store = {
-    BISHFPM_STORE_ABI_V1,
+    BISHFPM_STORE_ABI_V2,
     sizeof(bishfpm_store_descriptor_t),
     BISHFPM_STORE_TEXT,
     0,
@@ -270,9 +270,6 @@ const bishfpm_store_descriptor_t bishfpm_heavykeeper_store = {
     plugin_complete,
     plugin_complete,
     update_text,
-    NULL,
     query_text,
-    NULL,
     prune,
-    snapshot,
-    NULL};
+    snapshot};

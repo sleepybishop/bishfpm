@@ -274,7 +274,7 @@ static void snapshot(const void *raw, bishfpm_store_snapshot_t *out) {
       {s->config->options.buckets, s->config->options.cells_per_bucket, 0, 0}};
 }
 const bishfpm_store_descriptor_t bishfpm_wavingsketch_store = {
-    BISHFPM_STORE_ABI_V1,
+    BISHFPM_STORE_ABI_V2,
     sizeof(bishfpm_store_descriptor_t),
     BISHFPM_STORE_TEXT,
     0,
@@ -290,9 +290,6 @@ const bishfpm_store_descriptor_t bishfpm_wavingsketch_store = {
     plugin_complete,
     plugin_complete,
     update_text,
-    NULL,
     query_text,
-    NULL,
     prune,
-    snapshot,
-    NULL};
+    snapshot};
