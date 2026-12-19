@@ -37,7 +37,7 @@ for my $newline ("\n", "\r\n") {
     like $out,qr/Threshold profile: sensitive\b/,'pipe selects the requested profile';
     like $out,qr/Events processed: 1\b/,'profile header is skipped once';
 }
-for my $record ("1\tg\tx\0y\n", ('x'x4100)."\n") {
+for my $record ("1\tg\tx\0y\n", ('x'x16500)."\n") {
     my ($status,$err,$out)=run_input('stream_tsv',$record."2\tg\tok\n",1);
     isnt $status,0,'malformed first piped record makes exit fail';
     like $err,qr/Rejected records: 1; I\/O error: 0/,
@@ -47,7 +47,7 @@ for my $record ("1\tg\tx\0y\n", ('x'x4100)."\n") {
 
 for my $record ("nan\tg\tx\n","1junk\tg\tx\n","-1\tg\tx\n","1\t\tx\n",
                 "1\tg\t\n","1\tg\tx\x1fy\n","1\tg\t".('x'x256)."\n",
-                "1\tg\tx\0y\n",'x'x5000,"1\tg\t".join("\t",(1..33))."\n") {
+                "1\tg\tx\0y\n",'x'x17000,"1\tg\t".join("\t",(1..129))."\n") {
     my ($status,$err,$out)=run_input('stream_tsv',$record."\n2\tg\tok\n");
     isnt $status,0,'malformed TSV makes exit fail';
     like $err,qr/Rejected records: 1/,'TSV rejection counted once';

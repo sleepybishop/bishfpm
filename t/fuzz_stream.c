@@ -23,20 +23,28 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   bishfpm_config_t c;
   bishfpm_config_default(&c);
   c.max_groups = 4;
-  c.max_items_per_group = 64;
   c.topk_k = 8;
   c.max_event_items = 8;
-  c.max_candidates_per_event = 128;
   c.item_rate_threshold = c.min_pattern_rate = c.promotion_fraction = 0;
+  c.surge_mode = (bishfpm_surge_mode_t)((selector >> 5) & 3);
+  if (c.surge_mode == BISHFPM_SURGE_BURST)
+    c.promotion_fraction = 0.1;
+  c.item_surge_ratio = 2.0;
+  c.facet_delimiter = (selector & 16) ? '=' : '\0';
+  c.max_facets_per_group = 4;
+  c.facet_capacity = 8;
+  c.intersection_capacity = 8;
+  c.max_intersections_per_event = 4;
   c.min_itemset_order = 1;
-  c.max_itemset_order = 3;
+  c.max_itemset_order = 8;
   c.trigger_cooldown_ms = 10;
+  c.closure_ratio = .9;
   c.subsumption_ratio = .8;
   bishfpm_options_t engine_options;
   bishfpm_options_default(&engine_options);
   if (selector & 128) {
     engine_options.memory_mode = BISHFPM_MEMORY_DYNAMIC;
-    c.max_memory_bytes = 64U << 10;
+    c.max_memory_bytes = 512U << 10;
   }
   bishfpm_t *e;
   if (store == 5) {
@@ -123,8 +131,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     bishfpm_get_rejection_stats(e, &reasons);
     assert(reasons.invalid_input + reasons.event_items_limit +
                reasons.pattern_length_limit + reasons.candidate_limit +
-               reasons.group_limit + reasons.marginal_limit +
-               reasons.allocation_failure + reasons.reentrant ==
+               reasons.group_limit + reasons.allocation_failure +
+               reasons.reentrant ==
            st.events_rejected);
   }
   bishfpm_free(e);

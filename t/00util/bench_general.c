@@ -74,17 +74,26 @@ static const char *workload_names[] = {"stable", "burst", "churn"};
 
 static uint32_t event_mask(workload_t workload, unsigned step, unsigned events,
                            unsigned *seed) {
-  uint32_t mask = 0;
-  unsigned start = workload == CHURN ? (step < events / 2 ? 5 : 12) : 5;
-  unsigned draws = workload == CHURN ? 8 : 2;
-  unsigned vocabulary = workload == CHURN ? 12 : 4;
-  for (unsigned i = 0; i < draws; i++)
-    mask |= 1U << (start + ((random_next(seed) >> 16) % vocabulary));
-  if ((random_next(seed) >> 16) % 4)
-    mask |= 3;
+  unsigned r0 = random_next(seed);
+  unsigned r1 = random_next(seed);
+  unsigned bg = random_next(seed);
+  if ((r0 >> 16) % 3 == 0)
+    return 3; /* pair {0, 1} */
   if (workload != STABLE && step >= events / 3 && step < 2 * events / 3 &&
-      (random_next(seed) >> 16) % 8)
-    mask |= 28;
+      (r1 >> 16) % 3 != 0)
+    return 28; /* triple burst {2, 3, 4} */
+  unsigned start = workload == CHURN ? (step < events / 2 ? 5 : 12) : 5;
+  unsigned vocabulary = workload == CHURN ? 12 : 4;
+  unsigned order = workload == CHURN && (random_next(&bg) >> 16) % 2 ? 3 : 2;
+  uint32_t mask = 0;
+  unsigned bits = 0;
+  while (bits < order) {
+    uint32_t bit = 1U << (start + ((random_next(&bg) >> 16) % vocabulary));
+    if (!(mask & bit)) {
+      mask |= bit;
+      bits++;
+    }
+  }
   return mask;
 }
 
@@ -105,9 +114,11 @@ static void run(unsigned events, unsigned initial_seed, unsigned ss_capacity,
   bishfpm_config_t c;
   bishfpm_config_default(&c);
   c.max_groups = 1;
-  c.max_items_per_group = 64;
-  c.max_memory_bytes = 8U << 20;
+  c.max_memory_bytes = 32U << 20;
   c.item_rate_threshold = c.item_share_threshold = 0;
+  c.surge_mode = BISHFPM_SURGE_NONE;
+  c.intersection_capacity = 0;
+  c.closure_ratio = 0;
   c.min_pattern_rate = 10;
   c.promotion_fraction = .25;
   c.min_itemset_order = 2;
@@ -168,7 +179,7 @@ static void run(unsigned events, unsigned initial_seed, unsigned ss_capacity,
     group_count = group_count * decay + effective_weight;
     for (unsigned i = 0; i < PATTERNS; i++) {
       patterns[i].exact *= decay;
-      if ((mask & patterns[i].mask) == patterns[i].mask) {
+      if (mask == patterns[i].mask) {
         patterns[i].exact += effective_weight;
         candidate_updates++;
         if (!patterns[i].observed) {
@@ -194,7 +205,7 @@ static void run(unsigned events, unsigned initial_seed, unsigned ss_capacity,
       }
       int qualifies =
           patterns[i].exact >= 10 && patterns[i].exact >= .25L * group_count;
-      if (qualifies && (mask & patterns[i].mask) == patterns[i].mask) {
+      if (qualifies && mask == patterns[i].mask) {
         eligible++;
         confirmed += patterns[i].seen;
       }

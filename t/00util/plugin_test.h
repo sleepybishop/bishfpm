@@ -63,11 +63,12 @@ static inline bishfpm_config_t mining(void) {
   c.min_itemset_order = 2;
   c.max_itemset_order = 3;
   c.item_rate_threshold = c.item_share_threshold = c.promotion_fraction = 0;
+  c.surge_mode = BISHFPM_SURGE_NONE;
+  c.closure_ratio = 0;
   c.min_pattern_rate = 1;
   c.trigger_cooldown_ms = 0;
   c.ewma_half_life_ms = 1000;
   c.max_groups = 2;
-  c.max_items_per_group = 8;
   c.max_event_items = 8;
   c.hash_seed = 42;
   return c;
@@ -115,13 +116,13 @@ static inline void check_heuristic_engines(const bishfpm_store_descriptor_t *d,
   assert(e);
   *(uint32_t *)s = 0; /* config is owned after construction */
   assert(bishfpm_add_event_weighted(e, "g", 0, items, 3, 3, heuristic_alert,
-                                    e) == 4);
-  close_to(bishfpm_pattern_rate(e, "g", "a\037b", 1000), 1.5);
-  close_to(bishfpm_pattern_rate(e, "g", "a\037b", 0), 3);
+                                    e) == 1);
+  close_to(bishfpm_pattern_rate(e, "g", "a\037b\037c", 1000), 1.5);
+  close_to(bishfpm_pattern_rate(e, "g", "a\037b\037c", 0), 3);
   assert(bishfpm_add_event_weighted(e, "g", 1000, items, 3, 2, heuristic_alert,
-                                    e) == 4);
+                                    e) == 1);
   assert(bishfpm_add_event_weighted(e, "g", 0, items, 3, 2, NULL, NULL) >= 0);
-  close_to(bishfpm_pattern_rate(e, "g", "a\037b", 1000), 4.5);
+  close_to(bishfpm_pattern_rate(e, "g", "a\037b\037c", 1000), 4.5);
   bishfpm_stats_t st;
   bishfpm_get_stats(e, &st);
   bishfpm_memory_stats_t m;
@@ -132,10 +133,10 @@ static inline void check_heuristic_engines(const bishfpm_store_descriptor_t *d,
     assert(m.current_bytes <= m.peak_bytes && m.peak_bytes <= m.limit_bytes);
   bishfpm_store_snapshot_t snap;
   assert(bishfpm_get_store_snapshot(e, "g", sizeof(snap), &snap));
-  assert(snap.resident_patterns == 4 && snap.resident_capacity == 16 &&
+  assert(snap.resident_patterns == 1 && snap.resident_capacity == 16 &&
          snap.diagnostic[0] == diag0 && snap.diagnostic[1] == diag1);
   assert(bishfpm_prune(e, 1000000, .1) == 1);
-  assert(bishfpm_add_event(e, "g", 0, items, 3, heuristic_alert, e) == 4);
+  assert(bishfpm_add_event(e, "g", 0, items, 3, heuristic_alert, e) == 1);
   *(uint32_t *)s = saved;
   if (!dynamic) {
     c.max_memory_bytes = st.memory_bound_bytes - 1;
@@ -143,7 +144,7 @@ static inline void check_heuristic_engines(const bishfpm_store_descriptor_t *d,
   }
   bishfpm_free(e);
   c = mining();
-  c.max_items_per_group = 2;
+  c.max_itemset_order = 2;
   e = create_with_options(d, &c, s, n, dynamic);
   assert(e);
   assert(bishfpm_add_event(e, "g", 1000, items, 3, NULL, NULL) == -1);
@@ -182,13 +183,13 @@ static inline void check_heuristic_failures(const bishfpm_store_descriptor_t *d,
     if (result < 0) {
       rejected++;
       assert(bishfpm_group_rate(e, "g", 0) == 0);
-      assert(bishfpm_add_event(e, "g", 0, items, 3, NULL, NULL) == 4);
-      close_to(bishfpm_pattern_rate(e, "g", "a\037b", 0), 1);
+      assert(bishfpm_add_event(e, "g", 0, items, 3, NULL, NULL) == 1);
+      close_to(bishfpm_pattern_rate(e, "g", "a\037b\037c", 0), 1);
     } else
-      close_to(bishfpm_pattern_rate(e, "g", "a\037b", 1000), 1);
+      close_to(bishfpm_pattern_rate(e, "g", "a\037b\037c", 1000), 1);
     bishfpm_free(e);
   }
-  assert(constructor_failures >= 7 && rejected >= min_rejected);
+  assert(constructor_failures >= 8 && rejected >= min_rejected);
 }
 static inline void
 check_heuristic_capabilities(const bishfpm_store_descriptor_t *d,

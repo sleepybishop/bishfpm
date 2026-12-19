@@ -58,10 +58,10 @@ int main(int argc, char **argv) {
   bishfpm_config_default(&c);
   c.topk_k = 64;
   c.max_groups = 4;
-  c.max_items_per_group = 128;
   c.max_event_items = 16;
-  c.max_itemset_order = 3;
+  c.max_itemset_order = 8;
   c.item_rate_threshold = c.item_share_threshold = 0;
+  c.surge_mode = BISHFPM_SURGE_NONE;
   c.min_pattern_rate = .25;
   c.promotion_fraction = .01;
   c.min_lift = 0;

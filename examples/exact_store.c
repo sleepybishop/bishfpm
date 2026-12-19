@@ -96,32 +96,16 @@ static size_t find(const state_t *s, const char *text, size_t length) {
       return i;
   return s->count;
 }
-static size_t missing_text(const state_t *s, const bishfpm_store_event_t *e,
-                           size_t order, size_t depth, size_t start, char *text,
-                           size_t length) {
-  if (depth == order) {
-    text[length] = 0;
-    return find(s, text, length) == s->count;
-  }
-  size_t missing = 0;
-  for (size_t i = start; i + order - depth <= e->count; i++) {
-    size_t pos = length;
-    if (depth)
-      text[pos++] = '\037';
-    memcpy(text + pos, e->items[i], e->lengths[i]);
-    missing +=
-        missing_text(s, e, order, depth + 1, i + 1, text, pos + e->lengths[i]);
-  }
-  return missing;
-}
 static int prepare(void *raw, const bishfpm_store_event_t *e, void **token) {
   state_t *s = raw;
   assert(!s->token);
   size_t missing = 0;
   if (e->weight != 0) {
-    char text[BISHFPM_MAX_PATTERN_LEN];
-    for (size_t k = e->min_order; k <= e->max_order && k <= e->count; k++)
-      missing += missing_text(s, e, k, 0, 0, text, 0);
+    /* count absent host-selected patterns (root + intersections) directly */
+    for (size_t i = 0; i < e->candidate_count; i++) {
+      if (find(s, e->candidates[i], e->candidate_lengths[i]) == s->count)
+        missing++;
+    }
   }
   if (missing > s->config->options.capacity - s->count)
     return 0;

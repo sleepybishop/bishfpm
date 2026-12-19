@@ -28,6 +28,7 @@ int main(void) {
     bishfpm_config_default(&cfg);
     cfg.ewma_half_life_ms = 2000.0;
     cfg.item_rate_threshold = 4.0;
+    cfg.surge_mode = BISHFPM_SURGE_NONE;
     cfg.promotion_fraction = 0.15;
     cfg.min_pattern_rate = 4.0;
     cfg.min_lift = 1.20; /* require at least 1.2x lift */
@@ -72,6 +73,7 @@ int main(void) {
     bishfpm_config_default(&cfg);
     cfg.ewma_half_life_ms = 2000.0;
     cfg.item_rate_threshold = 4.0;
+    cfg.surge_mode = BISHFPM_SURGE_NONE;
     cfg.promotion_fraction = 0.15;
     cfg.min_pattern_rate = 4.0;
     cfg.min_itemset_order = 2;
@@ -126,6 +128,7 @@ int main(void) {
     bishfpm_config_default(&cfg);
     cfg.ewma_half_life_ms = 1000.0;
     cfg.item_rate_threshold = 5.0;
+    cfg.surge_mode = BISHFPM_SURGE_NONE;
     cfg.item_share_threshold = 0.50; /* item must have >= 50% of traffic */
     cfg.promotion_fraction = 0.20;
     cfg.min_pattern_rate = 5.0;

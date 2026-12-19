@@ -28,5 +28,6 @@ int main(void) {
   }
   printf("cooldown_ns_per_attempt=%.1f triggers=%u saturation=%u\n",
          (ns() - start) / 45000, triggers, suppressed);
-  free_group_resources(&g);
+  free(g.cooldowns);
+  free(g.cooldown_str);
 }

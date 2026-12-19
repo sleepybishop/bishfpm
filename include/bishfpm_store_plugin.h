@@ -79,12 +79,18 @@ typedef struct {
  * and common group time; never discount it again; zero weight cannot mutate;
  * queries are read-only and future queries cannot advance a watermark */
 typedef struct {
-  const char *const *items; /* canonical sorted unique items, before gating */
+  const char *const
+      *items; /* canonical sorted unique elevated items, after stage-1 gating */
   const size_t *lengths;
   size_t count;
   uint64_t time_ms;
   double weight;
   uint32_t min_order, max_order;
+  const char *const
+      *candidates; /* host-selected patterns (root + intersections)
+                    */
+  const size_t *candidate_lengths;
+  size_t candidate_count;
 } bishfpm_store_event_t;
 typedef struct {
   size_t resident_patterns, resident_capacity;

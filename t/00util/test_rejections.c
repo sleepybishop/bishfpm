@@ -33,7 +33,7 @@ static bishfpm_rejection_stats_t snapshot(bishfpm_t *e) {
   bishfpm_get_stats(e, &s);
   assert(r.invalid_input + r.reentrant + r.event_items_limit +
              r.pattern_length_limit + r.candidate_limit + r.group_limit +
-             r.marginal_limit + r.allocation_failure ==
+             r.allocation_failure ==
          s.events_rejected);
   return r;
 }
@@ -62,13 +62,14 @@ static void allocation_free_prune(void) {
   bishfpm_config_t c;
   bishfpm_config_default(&c);
   c.item_rate_threshold = 0;
+  c.surge_mode = BISHFPM_SURGE_NONE;
   c.min_pattern_rate = c.promotion_fraction = 0;
   c.ewma_half_life_ms = 1000;
   c.trigger_cooldown_ms = 0;
   bishfpm_t *e = create(&c);
   const char *ab[] = {"a", "b"};
   assert(bishfpm_add_event(e, "g", 0, ab, 2, NULL, NULL) >= 0);
-  /* Warm up marginal compaction, then populate a stronger group count. */
+  /* warm up maintenance, then populate a stronger group count */
   assert(bishfpm_prune(e, 0, .1) == 0);
   const char *a[] = {"a"};
   assert(bishfpm_add_event_weighted(e, "g", 1000, a, 1, 10, NULL, NULL) >= 0);
@@ -82,7 +83,7 @@ static void allocation_free_prune(void) {
   bishfpm_get_stats(e, &stats);
   assert(stats.items_pruned == 1);
   assert(bishfpm_group_rate(e, "g", 1000) == 10.5);
-  assert(stats.memory_current_bytes == before_bytes - sizeof("b"));
+  assert(stats.memory_current_bytes == before_bytes);
   bishfpm_free(e);
 }
 
@@ -91,9 +92,9 @@ int main(void) {
   bishfpm_config_t c;
   bishfpm_config_default(&c);
   c.max_groups = 1;
-  c.max_items_per_group = 2;
+  c.item_rate_threshold = 0;
+  c.surge_mode = BISHFPM_SURGE_NONE;
   c.max_event_items = 3;
-  c.max_candidates_per_event = 1;
   c.min_itemset_order = c.max_itemset_order = 2;
   bishfpm_t *e = create(&c);
   const char *ab[] = {"a", "b"}, *abc[] = {"a", "b", "c"};
@@ -106,16 +107,14 @@ int main(void) {
   assert(bishfpm_add_event(e, "g", 1, wide, 4, NULL, NULL) == -1);
   assert(bishfpm_add_event(e, "g", 1, abc, 3, NULL, NULL) == -1);
   assert(bishfpm_add_event(e, "g", 1, ab, 2, NULL, NULL) >= 0);
-  const char *ac[] = {"a", "c"};
-  assert(bishfpm_add_event(e, "g", 1, ac, 2, NULL, NULL) == -1);
   assert(bishfpm_add_event(e, "h", 1, ab, 2, NULL, NULL) == -1);
   assert(bishfpm_group_rate(e, "g", 1) == 1);
   bishfpm_rejection_stats_t r = snapshot(e);
   assert(r.invalid_input == 3 && r.event_items_limit == 1 &&
-         r.candidate_limit == 1 && r.marginal_limit == 1 && r.group_limit == 1);
+         r.candidate_limit == 1 && r.group_limit == 1);
   bishfpm_stats_t budget;
   bishfpm_get_stats(e, &budget);
-  assert(budget.budget_rejections == 4);
+  assert(budget.budget_rejections == 3);
   bishfpm_rejection_stats_t unchanged = r;
   bishfpm_get_rejection_stats(NULL, &unchanged);
   assert(!memcmp(&r, &unchanged, sizeof(r)));
@@ -123,19 +122,22 @@ int main(void) {
   bishfpm_free(e);
 
   bishfpm_config_default(&c);
+  c.item_rate_threshold = 0;
+  c.surge_mode = BISHFPM_SURGE_NONE;
   e = create(&c);
-  char long_items[3][201];
-  const char *long_keys[3];
-  for (int i = 0; i < 3; i++) {
-    memset(long_items[i], 'a' + i, 200);
-    long_items[i][200] = 0;
+  char long_items[18][251];
+  const char *long_keys[18];
+  for (int i = 0; i < 18; i++) {
+    memset(long_items[i], 'a' + i, 250);
+    long_items[i][250] = 0;
     long_keys[i] = long_items[i];
   }
-  assert(bishfpm_add_event(e, "g", 1, long_keys, 3, NULL, NULL) == -1);
+  assert(bishfpm_add_event(e, "g", 1, long_keys, 18, NULL, NULL) == -1);
   assert(snapshot(e).pattern_length_limit == 1);
   bishfpm_free(e);
 
   c.item_rate_threshold = c.min_pattern_rate = c.promotion_fraction = 0;
+  c.surge_mode = BISHFPM_SURGE_NONE;
   e = create(&c);
   assert(bishfpm_add_event(e, "g", 1, ab, 2, nested, e) >= 0);
   assert(snapshot(e).reentrant == 1);
@@ -164,7 +166,7 @@ int main(void) {
       r = snapshot(e);
       if (rc < 0) {
         failed++;
-        assert(r.allocation_failure == 1 && r.marginal_limit == 0);
+        assert(r.allocation_failure == 1);
         assert(bishfpm_group_rate(e, "g", 1) == (existing > 0));
         bishfpm_stats_t s;
         bishfpm_get_stats(e, &s);

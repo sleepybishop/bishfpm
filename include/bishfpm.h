@@ -19,14 +19,21 @@ extern "C" {
 #define BISHFPM_DEFAULT_PROMOTION_FRAC 0.20
 #define BISHFPM_DEFAULT_MIN_PATTERN_RATE 5.0
 #define BISHFPM_DEFAULT_MIN_ORDER 2
-#define BISHFPM_DEFAULT_MAX_ORDER 3
+#define BISHFPM_DEFAULT_MAX_ORDER 128
 #define BISHFPM_DEFAULT_TOPK_K 64
 #define BISHFPM_DEFAULT_COOLDOWN_MS 10000
 #define BISHFPM_DEFAULT_ITEM_SHARE_THRESHOLD 0.0
 #define BISHFPM_DEFAULT_MIN_LIFT 0.0
 #define BISHFPM_DEFAULT_SUBSUMPTION_RATIO 0.0
+#define BISHFPM_DEFAULT_CLOSURE_RATIO 0.90
+#define BISHFPM_DEFAULT_BASELINE_HALF_LIFE_MS 0.0
+#define BISHFPM_DEFAULT_ITEM_SURGE_RATIO 2.0
+#define BISHFPM_DEFAULT_FACET_DELIMITER '='
+#define BISHFPM_DEFAULT_MAX_FACETS_PER_GROUP 64
+#define BISHFPM_DEFAULT_FACET_CAPACITY 32
+#define BISHFPM_DEFAULT_INTERSECTION_CAPACITY 128
+#define BISHFPM_DEFAULT_MAX_INTERSECTIONS 16
 #define BISHFPM_DEFAULT_MAX_GROUPS 32
-#define BISHFPM_DEFAULT_MAX_ITEMS_PER_GROUP 1024
 #define BISHFPM_DEFAULT_HASH_SEED 0
 
 typedef enum {
@@ -36,35 +43,50 @@ typedef enum {
   BISHFPM_SURGE_NONE = 3      /* disable surge gating (static thresholds) */
 } bishfpm_surge_mode_t;
 
-/* Configuration parameters. Floating-point fields must be finite.
- * Count thresholds and min_lift must be nonnegative; shares and
- * subsumption_ratio must be in [0, 1]. When min_pattern_rate is positive,
- * item_rate_threshold must not exceed it. Capacity and work limits must be
- * positive and within the ranges below. In conservative memory mode the
- * configured worst-case payload bound must fit max_memory_bytes. */
+/* configuration parameters. floating-point fields must be finite.
+ * count thresholds, min_lift, baseline_half_life_ms, and item_surge_ratio must
+ * be nonnegative; shares, subsumption_ratio, and closure_ratio must be in
+ * [0, 1]. when both subsumption_ratio and closure_ratio are positive,
+ * subsumption_ratio must not exceed closure_ratio. when min_pattern_rate is
+ * positive, item_rate_threshold must not exceed it. in BISHFPM_SURGE_BURST, at
+ * least one of promotion_fraction or min_pattern_rate must be positive.
+ * baseline_half_life_ms of 0 auto-scales to 10 * ewma_half_life_ms when surge
+ * is enabled; positive values must exceed ewma_half_life_ms. in conservative
+ * memory mode the configured worst-case payload bound must fit
+ * max_memory_bytes. */
 typedef struct {
-  double ewma_half_life_ms;    /* positive half-life for continuous decay */
-  double item_rate_threshold;  /* minimum decayed item count for gating */
-  double item_share_threshold; /* min fraction of group count for item gating
-                                  (0.0 to disable) */
-  double promotion_fraction;   /* minimum pattern lower-count / group count */
-  double min_pattern_rate;     /* minimum decayed pattern lower count */
+  double ewma_half_life_ms;     /* positive half-life for continuous decay */
+  double baseline_half_life_ms; /* slow EWMA half-life (0 = 10x fast) */
+  double item_rate_threshold;   /* minimum decayed item count for gating */
+  double item_share_threshold;  /* min fraction of group count for item gating
+                                   (0.0 to disable) */
+  double item_surge_ratio; /* min fast/slow ratio for SHARE/VELOCITY modes (0.0
+                              disables those modes; unused in BURST/NONE) */
+  bishfpm_surge_mode_t surge_mode; /* burst mixture, share ratio, velocity
+                                      ratio, or disabled */
+  double promotion_fraction; /* minimum pattern lower-count / group count */
+  double min_pattern_rate;   /* minimum decayed pattern lower count */
   double min_lift; /* min statistical lift for combination alert (0.0 to
                       disable) */
   double subsumption_ratio;   /* suppress when candidate lower count < ratio *
                                  active subset lower count (0.0 to disable) */
+  double closure_ratio;       /* suppress smaller intersection when superset
+                                 lower >= ratio * subset lower (0.0 to disable) */
   uint32_t min_itemset_order; /* 1..max_itemset_order */
   uint32_t max_itemset_order; /* at most BISHFPM_MAX_ITEMSET_ORDER */
   uint32_t topk_k; /* 1..1000000; general-store capacity and cooldown sizing */
   uint64_t trigger_cooldown_ms; /* cooldown before re-triggering same pattern */
   uint32_t max_groups;          /* 1..65536 groups */
-  uint32_t max_items_per_group; /* 1..1048576 items per group */
-  uint64_t hash_seed;           /* hash seed for partitioning (0 = default) */
+  char facet_delimiter;         /* facet prefix delimiter (default '=', 0 = one
+                                   facet) */
+  uint32_t max_facets_per_group;        /* 1..256 facets per group */
+  uint32_t facet_capacity;              /* 1..4096 top-k entries per facet */
+  uint32_t intersection_capacity;       /* 0..512 indexed resident patterns */
+  uint32_t max_intersections_per_event; /* 0..256 intersections per event */
+  uint64_t hash_seed;       /* hash seed for partitioning (0 = default) */
   uint32_t max_event_items; /* input pointer count, default 256, at most 4096 */
-  uint32_t max_candidates_per_event; /* worst-case subset budget, default 8192;
-                                       ceiling BISHFPM_MAX_EVENT_CANDIDATES */
-  size_t max_memory_bytes; /* conservative requested-payload budget, default 256
-                              MiB */
+  size_t max_memory_bytes;  /* conservative requested-payload budget, default
+                               256 MiB */
 } bishfpm_config_t;
 
 /* operational statistics */
@@ -98,7 +120,6 @@ typedef struct {
   uint64_t pattern_length_limit;
   uint64_t candidate_limit;
   uint64_t group_limit;
-  uint64_t marginal_limit;
   uint64_t allocation_failure;
 } bishfpm_rejection_stats_t;
 
@@ -200,12 +221,9 @@ double bishfpm_item_rate(bishfpm_t *engine, const char *group_key,
 double bishfpm_pattern_rate(bishfpm_t *engine, const char *group_key,
                             const char *pattern, uint64_t now_ms);
 
-/* Full maintenance: remove groups, marginal counts, and SS/FSS patterns
- * strictly below min_rate. Removing a group discards all its state regardless
- * of pattern cutoffs. Successful maintenance advances surviving group clocks,
- * clamping late timestamps to their watermarks. Returns groups removed, not
- * items or patterns; zero can still mean those were pruned.
- * Nonfinite/nonpositive min_rate and reentrant calls are no-ops. */
+/* full maintenance: remove groups, facet items, and SS/FSS patterns strictly
+ * below min_rate; idle prefixed facets and expired cooldowns are reclaimed;
+ * returns groups removed, not items or patterns */
 size_t bishfpm_prune(bishfpm_t *engine, uint64_t now_ms, double min_rate);
 
 typedef struct {

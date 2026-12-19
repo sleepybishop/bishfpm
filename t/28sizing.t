@@ -34,7 +34,7 @@ for my $workload (qw(stable burst churn)) {
                 ok $row->[$index{resident_patterns}] <= $row->[$index{resident_capacity}],
                     "$capacity: pressure occupancy fits capacity";
                 ok $row->[$index{current_bytes}] <= $row->[$index{peak_bytes}]
-                    && $row->[$index{peak_bytes}] <= 8 * 1024 * 1024,
+                    && $row->[$index{peak_bytes}] <= 32 * 1024 * 1024,
                     "$capacity: full engine memory measured within limit";
                 if ($workload eq 'stable') {
                     is $row->[$index{burst_first_eligible_event}], -1,

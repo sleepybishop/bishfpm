@@ -33,9 +33,11 @@ int main(void) {
   cfg.item_rate_threshold = 0;
   cfg.topk_k = 8;
   cfg.max_groups = 1000;
-  cfg.max_items_per_group = 16;
   cfg.max_event_items = 16;
-  cfg.max_memory_bytes = 256U << 10;
+  cfg.surge_mode = BISHFPM_SURGE_NONE;
+  cfg.facet_capacity = 16;
+  cfg.max_facets_per_group = 1;
+  cfg.max_memory_bytes = 2U << 20;
   engine = bishfpm_create_with_options(&cfg, &general);
   if (!engine) return 11;
   if (bishfpm_add_event(engine, "g", 0, items, 2, NULL, NULL) < 0) return 12;

@@ -42,6 +42,7 @@ static void test_lift_range(void) {
       c.ewma_half_life_ms = 1000;
       c.min_itemset_order = c.max_itemset_order = 2;
       c.item_rate_threshold = c.item_share_threshold = 0;
+      c.surge_mode = BISHFPM_SURGE_NONE;
       c.min_pattern_rate = c.promotion_fraction = 0;
       c.trigger_cooldown_ms = 0;
       c.min_lift = reject ? (extreme ? ldexp(1.0, 668) : nextafter(2, 3)) : 2;
@@ -70,6 +71,7 @@ static void test_lift_range(void) {
   bishfpm_config_default(&c);
   c.min_itemset_order = c.max_itemset_order = 32;
   c.item_rate_threshold = c.min_pattern_rate = c.promotion_fraction = 0;
+  c.surge_mode = BISHFPM_SURGE_NONE;
   c.min_lift = 2;
   bishfpm_t *engine = bishfpm_create(&c);
   assert(engine);
@@ -105,6 +107,7 @@ static void test_f01_prune_lookup_chains(void) {
   bishfpm_config_t c;
   bishfpm_config_default(&c);
   c.item_rate_threshold = 0;
+  c.surge_mode = BISHFPM_SURGE_NONE;
   c.min_pattern_rate = 0;
   c.promotion_fraction = 0;
   c.max_itemset_order = 2;
@@ -131,6 +134,7 @@ static void test_f02_duplicate_items(void) {
   bishfpm_config_t c;
   bishfpm_config_default(&c);
   c.item_rate_threshold = 0;
+  c.surge_mode = BISHFPM_SURGE_NONE;
   c.min_pattern_rate = 0;
   c.promotion_fraction = 0;
   c.min_itemset_order = 2;
@@ -177,6 +181,7 @@ static void test_f04_cooldown_monotonicity(void) {
   bishfpm_config_t c;
   bishfpm_config_default(&c);
   c.item_rate_threshold = 0;
+  c.surge_mode = BISHFPM_SURGE_NONE;
   c.min_pattern_rate = 0;
   c.promotion_fraction = 0;
   c.min_itemset_order = 2;
@@ -220,6 +225,7 @@ static void test_f05_cooldown_saturation(void) {
   bishfpm_config_t c;
   bishfpm_config_default(&c);
   c.item_rate_threshold = 0;
+  c.surge_mode = BISHFPM_SURGE_NONE;
   c.min_pattern_rate = 0;
   c.promotion_fraction = 0;
   c.min_itemset_order = 1;
@@ -300,6 +306,7 @@ static void test_f09_reentrancy_guard(void) {
   bishfpm_config_t c;
   bishfpm_config_default(&c);
   c.item_rate_threshold = 0;
+  c.surge_mode = BISHFPM_SURGE_NONE;
   c.min_pattern_rate = 0;
   c.promotion_fraction = 0;
   c.min_itemset_order = 2;
@@ -320,6 +327,7 @@ static void test_f10_candidate_order_bounds(void) {
   bishfpm_config_t c;
   bishfpm_config_default(&c);
   c.item_rate_threshold = 0;
+  c.surge_mode = BISHFPM_SURGE_NONE;
   c.min_pattern_rate = 0;
   c.promotion_fraction = 0;
   c.min_itemset_order = 2;
@@ -340,32 +348,36 @@ static void test_f10_candidate_order_bounds(void) {
   bishfpm_free(e);
 }
 
-/* Events below the minimum order still contribute group and item history. */
+/* events below the minimum order still contribute group and item history */
 static void test_no_candidate_length_limit(void) {
   bishfpm_config_t c;
   bishfpm_config_default(&c);
-  c.min_itemset_order = c.max_itemset_order = 4;
+  c.min_itemset_order = c.max_itemset_order = 18;
   c.item_rate_threshold = c.min_pattern_rate = c.promotion_fraction = 0;
+  c.surge_mode = BISHFPM_SURGE_NONE;
   bishfpm_t *e = bishfpm_create(&c);
   assert(e);
 
-  char names[4][201];
-  const char *items[4];
-  for (size_t i = 0; i < 4; i++) {
+  char names[18][251];
+  const char *items[18];
+  for (size_t i = 0; i < 18; i++) {
     memset(names[i], 'a' + (int)i, sizeof(names[i]) - 1);
     names[i][sizeof(names[i]) - 1] = '\0';
     items[i] = names[i];
   }
-  /* Each item fits, but the untracked three-item encoding would not. */
-  assert(bishfpm_add_event(e, "g", 1000, items, 3, NULL, NULL) == 0);
-  const char *duplicates[] = {items[2], items[0], items[1], items[1]};
-  assert(bishfpm_add_event(e, "g", 1000, duplicates, 4, NULL, NULL) == 0);
+  /* each item fits, but the untracked 17-item encoding exceeds 4096 bytes */
+  assert(bishfpm_add_event(e, "g", 1000, items, 17, NULL, NULL) == 0);
+  const char *duplicates[18];
+  for (size_t i = 0; i < 17; i++)
+    duplicates[i] = items[i];
+  duplicates[17] = items[1];
+  assert(bishfpm_add_event(e, "g", 1000, duplicates, 18, NULL, NULL) == 0);
   assert(bishfpm_group_rate(e, "g", 0) == 2);
-  for (size_t i = 0; i < 3; i++)
+  for (size_t i = 0; i < 17; i++)
     assert(bishfpm_item_rate(e, "g", items[i], 0) == 2);
 
-  /* A configured candidate that exceeds the encoding limit still rejects. */
-  assert(bishfpm_add_event(e, "g", 10000, items, 4, NULL, NULL) == -1);
+  /* a configured candidate that exceeds the encoding limit still rejects */
+  assert(bishfpm_add_event(e, "g", 10000, items, 18, NULL, NULL) == -1);
   const char *delimiter[] = {"bad\037item"};
   assert(bishfpm_add_event(e, "g", 10000, delimiter, 1, NULL, NULL) == -1);
   char oversized[BISHFPM_MAX_ITEM_LEN + 1];
@@ -374,9 +386,9 @@ static void test_no_candidate_length_limit(void) {
   const char *invalid[] = {oversized};
   assert(bishfpm_add_event(e, "g", 10000, invalid, 1, NULL, NULL) == -1);
   assert(bishfpm_group_rate(e, "g", 0) == 2);
-  for (size_t i = 0; i < 3; i++)
+  for (size_t i = 0; i < 17; i++)
     assert(bishfpm_item_rate(e, "g", items[i], 0) == 2);
-  assert(bishfpm_item_rate(e, "g", items[3], 0) == 0);
+  assert(bishfpm_item_rate(e, "g", items[17], 0) == 0);
 
   bishfpm_stats_t stats;
   bishfpm_rejection_stats_t reasons;
@@ -412,6 +424,7 @@ static void test_f12_subsumption_invariance(void) {
   bishfpm_config_t c;
   bishfpm_config_default(&c);
   c.item_rate_threshold = 0;
+  c.surge_mode = BISHFPM_SURGE_NONE;
   c.min_pattern_rate = 0;
   c.promotion_fraction = 0;
   c.min_itemset_order = 2;
@@ -474,6 +487,62 @@ static void test_f14_config_validation(void) {
   bishfpm_config_default(&c);
   c.topk_k = 0;
   assert(bishfpm_create(&c) == NULL);
+
+  /* invalid wide coalescing knobs */
+  bishfpm_config_default(&c);
+  c.baseline_half_life_ms = c.ewma_half_life_ms;
+  assert(bishfpm_create(&c) == NULL);
+
+  bishfpm_config_default(&c);
+  c.baseline_half_life_ms = -1.0;
+  assert(bishfpm_create(&c) == NULL);
+
+  bishfpm_config_default(&c);
+  c.item_surge_ratio = -0.1;
+  assert(bishfpm_create(&c) == NULL);
+
+  bishfpm_config_default(&c);
+  c.surge_mode = (bishfpm_surge_mode_t)99;
+  assert(bishfpm_create(&c) == NULL);
+
+  bishfpm_config_default(&c);
+  c.surge_mode = BISHFPM_SURGE_BURST;
+  c.promotion_fraction = 0.0;
+  c.min_pattern_rate = 0.0;
+  assert(bishfpm_create(&c) == NULL);
+
+  bishfpm_config_default(&c);
+  c.closure_ratio = 1.1;
+  assert(bishfpm_create(&c) == NULL);
+
+  bishfpm_config_default(&c);
+  c.closure_ratio = 0.7;
+  c.subsumption_ratio = 0.8;
+  assert(bishfpm_create(&c) == NULL);
+
+  bishfpm_config_default(&c);
+  c.max_facets_per_group = 0;
+  assert(bishfpm_create(&c) == NULL);
+
+  bishfpm_config_default(&c);
+  c.max_facets_per_group = 257;
+  assert(bishfpm_create(&c) == NULL);
+
+  bishfpm_config_default(&c);
+  c.facet_capacity = 0;
+  assert(bishfpm_create(&c) == NULL);
+
+  bishfpm_config_default(&c);
+  c.facet_capacity = 4097;
+  assert(bishfpm_create(&c) == NULL);
+
+  bishfpm_config_default(&c);
+  c.intersection_capacity = 513;
+  assert(bishfpm_create(&c) == NULL);
+
+  bishfpm_config_default(&c);
+  c.max_intersections_per_event = 257;
+  assert(bishfpm_create(&c) == NULL);
 }
 
 /* f15: counter precision beyond 2^24 */
@@ -497,6 +566,7 @@ static void test_max_groups_and_stats(void) {
   bishfpm_config_default(&c);
   c.max_groups = 2;
   c.item_rate_threshold = 0.0;
+  c.surge_mode = BISHFPM_SURGE_NONE;
   c.promotion_fraction = 0.0;
   c.min_pattern_rate = 0.0;
 
@@ -528,8 +598,8 @@ static void test_max_groups_and_stats(void) {
   bishfpm_free(e);
 }
 
-/* max_items_per_group, loss margin validation, keyed hashing, pruning stats */
-static void test_max_items_and_loss_guard_and_seeds(void) {
+/* loss margin validation, keyed hashing, and pruning stats */
+static void test_loss_guard_and_seeds(void) {
   bishfpm_config_t c;
   bishfpm_config_default(&c);
 
@@ -538,44 +608,26 @@ static void test_max_items_and_loss_guard_and_seeds(void) {
   c.item_rate_threshold = 10.0;
   assert(bishfpm_create(&c) == NULL);
 
-  /* 2. max_items_per_group budget and keyed hashing */
+  /* 2. keyed hashing and pruning stats with fixed-size facets */
   bishfpm_config_default(&c);
-  c.max_items_per_group = 2;
+  c.facet_capacity = 4;
   c.hash_seed = 0xa5a5a5a512345678ULL;
   c.item_rate_threshold = 0.0;
+  c.surge_mode = BISHFPM_SURGE_NONE;
   c.min_pattern_rate = 0.0;
   c.promotion_fraction = 0.0;
-
   bishfpm_t *e = bishfpm_create(&c);
   assert(e != NULL);
-
   const char *items1[] = {"item_a", "item_b"};
-  int rc = bishfpm_add_event(e, "grp", 1000, items1, 2, NULL, NULL);
-  assert(rc >= 0);
-
-  /* third item should be rejected by max_items_per_group */
-  const char *items2[] = {"item_c"};
-  rc = bishfpm_add_event(e, "grp", 1000, items2, 1, NULL, NULL);
-  assert(rc == -1);
-  assert(bishfpm_group_rate(e, "grp", 1000) == 1);
-
-  double ra = bishfpm_item_rate(e, "grp", "item_a", 1000);
-  double rb = bishfpm_item_rate(e, "grp", "item_b", 1000);
-  double rc_rate = bishfpm_item_rate(e, "grp", "item_c", 1000);
-  assert(ra > 0.0);
-  assert(rb > 0.0);
-  assert(rc_rate == 0.0);
-
-  /* 3. pruning stats */
-  size_t pruned = bishfpm_prune(e, 50000, 10.0);
-  assert(pruned == 1);
-
+  assert(bishfpm_add_event(e, "grp", 1000, items1, 2, NULL, NULL) >= 0);
+  assert(bishfpm_item_rate(e, "grp", "item_a", 1000) > 0.0);
+  assert(bishfpm_item_rate(e, "grp", "item_b", 1000) > 0.0);
+  assert(bishfpm_prune(e, 50000, 10.0) == 1);
   bishfpm_stats_t st;
   bishfpm_get_stats(e, &st);
   assert(st.groups_pruned == 1);
   assert(st.items_pruned == 2);
   assert(st.active_groups == 0);
-
   bishfpm_free(e);
 }
 
@@ -584,18 +636,19 @@ static void test_f03_f13_atomicity_and_limits(void) {
   bishfpm_config_t c;
   bishfpm_config_default(&c);
   c.item_rate_threshold = 0;
+  c.surge_mode = BISHFPM_SURGE_NONE;
   c.min_pattern_rate = 0;
   c.promotion_fraction = 0;
   c.min_itemset_order = 1;
-  c.max_itemset_order = 3;
+  c.max_itemset_order = 18;
 
   bishfpm_t *e = bishfpm_create(&c);
   assert(e != NULL);
 
-  /* oversized key at low-level topk api (> 512 bytes) */
+  /* oversized key at low-level topk api (> 4096 bytes) */
   bishfpm_topk_t *topk = bishfpm_topk_new(10, 1000.0);
   assert(topk != NULL);
-  char huge_key[700];
+  char huge_key[BISHFPM_MAX_PATTERN_LEN + 100];
   memset(huge_key, 'x', sizeof(huge_key) - 1);
   huge_key[sizeof(huge_key) - 1] = '\0';
   assert(bishfpm_topk_add(topk, huge_key, 10, 1000) == 0.0);
@@ -612,23 +665,21 @@ static void test_f03_f13_atomicity_and_limits(void) {
   assert(rc_long == -1);
   assert(bishfpm_group_rate(e, "grp_long", 1000) == 0.0);
 
-  /* oversized combination: three 200-byte items sum to > 512 bytes */
-  char item1[201];
-  char item2[201];
-  char item3[201];
-  memset(item1, 'y', sizeof(item1) - 1);
-  item1[sizeof(item1) - 1] = '\0';
-  memset(item2, 'z', sizeof(item2) - 1);
-  item2[sizeof(item2) - 1] = '\0';
-  memset(item3, 'w', sizeof(item3) - 1);
-  item3[sizeof(item3) - 1] = '\0';
-  const char *triple[] = {item1, item2, item3};
+  /* oversized combination: eighteen 250-byte items sum to > 4096 bytes */
+  char wide_items[18][251];
+  const char *wide_ptrs[18];
+  for (size_t i = 0; i < 18; i++) {
+    memset(wide_items[i], 'a' + (int)i, sizeof(wide_items[i]) - 1);
+    wide_items[i][sizeof(wide_items[i]) - 1] = '\0';
+    wide_ptrs[i] = wide_items[i];
+  }
 
-  int rc_triple = bishfpm_add_event(e, "grp_comb", 1000, triple, 3, NULL, NULL);
-  assert(rc_triple == -1);
+  int rc_wide =
+      bishfpm_add_event(e, "grp_comb", 1000, wide_ptrs, 18, NULL, NULL);
+  assert(rc_wide == -1);
   /* verify no mutation occurred */
   assert(bishfpm_group_rate(e, "grp_comb", 1000) == 0.0);
-  assert(bishfpm_item_rate(e, "grp_comb", item1, 1000) == 0.0);
+  assert(bishfpm_item_rate(e, "grp_comb", wide_items[0], 1000) == 0.0);
 
   /* oversized event exceeding scratch arena (4097 items) */
   const char **many = malloc(4097 * sizeof(const char *));
@@ -654,6 +705,7 @@ static void test_f08_late_arrival_consistency(void) {
   bishfpm_config_default(&c);
   c.ewma_half_life_ms = 1000.0;
   c.item_rate_threshold = 0.0;
+  c.surge_mode = BISHFPM_SURGE_NONE;
   c.promotion_fraction = 0.0;
   c.min_pattern_rate = 0.0;
   c.min_itemset_order = 1;
@@ -686,6 +738,7 @@ static void test_f04_late_arrival_cooldown_retention(void) {
   bishfpm_config_t c;
   bishfpm_config_default(&c);
   c.item_rate_threshold = 0;
+  c.surge_mode = BISHFPM_SURGE_NONE;
   c.min_pattern_rate = 0;
   c.promotion_fraction = 0;
   c.min_itemset_order = 1;
@@ -765,96 +818,107 @@ static void check_callback_lift(const char *group, const bishfpm_trigger_t *t,
 
 static void test_filtered_lift_and_callback_stats(void) {
   unsigned delivered = 0, suppressed = 0;
-  for (unsigned filter = 0; filter < 3; filter++) {
-    for (unsigned seeded = 0; seeded < 2; seeded++) {
-      bishfpm_config_t c;
-      bishfpm_config_default(&c);
-      c.min_itemset_order = 2;
-      c.max_itemset_order = 3;
-      c.item_rate_threshold = 3;
-      c.item_share_threshold = 0;
-      c.min_pattern_rate = 3;
-      c.promotion_fraction = 0;
-      c.ewma_half_life_ms = 1000000;
-      c.trigger_cooldown_ms = 100;
-      c.subsumption_ratio = .85;
-      c.topk_k = 64;
-      c.min_lift = filter == 0 ? 0 : filter == 1 ? 1.1 : 1e100;
-      c.hash_seed = seeded ? UINT64_C(0xfedcba9876543210) : 0;
-      bishfpm_t *with_cb = bishfpm_create(&c);
-      bishfpm_t *without_cb = bishfpm_create(&c);
-      assert(with_cb && without_cb);
-      lift_oracle_t oracle = {with_cb, 0};
-      const char *selected[] = {"a", "b", "c"};
-      const char *background[] = {"background"};
-      const char *a[] = {"a"}, *b[] = {"b"};
-      for (unsigned control = 0; control < 2; control++) {
-        bishfpm_t *e = control ? without_cb : with_cb;
-        assert(bishfpm_add_event_weighted(e, "g", 0, selected, 3, 10, NULL,
-                                          NULL) >= 0);
-        assert(bishfpm_add_event_weighted(e, "g", 0, background, 1, 100, NULL,
-                                          NULL) == 0);
-        assert(bishfpm_add_event_weighted(e, "g", 0, a, 1, 20, NULL, NULL) ==
-               0);
-        assert(bishfpm_add_event_weighted(e, "g", 0, b, 1, 30, NULL, NULL) ==
-               0);
+  for (unsigned fss = 0; fss < 2; fss++) {
+    for (unsigned filter = 0; filter < 3; filter++) {
+      for (unsigned seeded = 0; seeded < 2; seeded++) {
+        bishfpm_config_t c;
+        bishfpm_config_default(&c);
+        c.min_itemset_order = 2;
+        c.max_itemset_order = 3;
+        c.item_rate_threshold = 6;
+        c.item_share_threshold = 0;
+        c.surge_mode = BISHFPM_SURGE_NONE;
+        c.min_pattern_rate = 6;
+        c.promotion_fraction = 0;
+        c.ewma_half_life_ms = 1000000;
+        c.trigger_cooldown_ms = 100;
+        c.subsumption_ratio = .85;
+        c.topk_k = 64;
+        c.min_lift = filter == 0 ? 0 : filter == 1 ? 1.1 : 1e100;
+        c.hash_seed = seeded ? UINT64_C(0xfedcba9876543210) : 0;
+        bishfpm_options_t options;
+        bishfpm_options_default(&options);
+        if (fss) {
+          options.store = BISHFPM_STORE_FSS;
+          options.sketch_width = 17;
+        }
+        bishfpm_t *with_cb = bishfpm_create_with_options(&c, &options);
+        bishfpm_t *without_cb = bishfpm_create_with_options(&c, &options);
+        assert(with_cb && without_cb);
+        lift_oracle_t oracle = {with_cb, 0};
+        const char *selected[] = {"a", "b", "c"};
+        const char *background[] = {"background"};
+        const char *a[] = {"a"}, *b[] = {"b"};
+        for (unsigned control = 0; control < 2; control++) {
+          bishfpm_t *e = control ? without_cb : with_cb;
+          assert(bishfpm_add_event_weighted(e, "g", 0, selected, 3, 10, NULL,
+                                            NULL) >= 0);
+          assert(bishfpm_add_event_weighted(e, "g", 0, background, 1, 100, NULL,
+                                            NULL) == 0);
+          assert(bishfpm_add_event_weighted(e, "g", 0, a, 1, 20, NULL, NULL) ==
+                 0);
+          assert(bishfpm_add_event_weighted(e, "g", 0, b, 1, 30, NULL, NULL) ==
+                 0);
+        }
+        /* Cold items precede, separate, and follow the elevated items. */
+        const char *all[] = {"0", "a", "aa", "b", "bb", "c", "cc"};
+        const uint64_t times[] = {1000, 1000, 900, 1100, 1200};
+        for (size_t i = 0; i < sizeof(times) / sizeof(*times); i++) {
+          int notified = bishfpm_add_event(with_cb, "g", times[i], all, 7,
+                                           check_callback_lift, &oracle);
+          int silent =
+              bishfpm_add_event(without_cb, "g", times[i], all, 7, NULL, NULL);
+          assert(notified >= 0 && notified == silent);
+          bishfpm_stats_t x, y;
+          bishfpm_get_stats(with_cb, &x);
+          bishfpm_get_stats(without_cb, &y);
+          assert(x.triggers_emitted == y.triggers_emitted);
+          assert(x.triggers_suppressed == y.triggers_suppressed);
+          assert(x.cooldown_saturation == y.cooldown_saturation);
+          assert(x.candidates_evaluated == y.candidates_evaluated);
+          assert(x.callbacks_delivered == oracle.calls &&
+                 y.callbacks_delivered == 0);
+          delivered += notified;
+          suppressed += x.triggers_suppressed > 0;
+        }
+        if (filter == 2)
+          assert(oracle.calls == 0);
+        else
+          assert(oracle.calls > 0);
+        bishfpm_free(with_cb);
+        bishfpm_free(without_cb);
       }
-      /* cold items precede, separate, and follow the elevated items */
-      const char *all[] = {"0", "a", "aa", "b", "bb", "c", "cc"};
-      const uint64_t times[] = {1000, 1000, 900, 1100, 1200};
-      for (size_t i = 0; i < sizeof(times) / sizeof(*times); i++) {
-        int notified = bishfpm_add_event(with_cb, "g", times[i], all, 7,
-                                         check_callback_lift, &oracle);
-        int silent =
-            bishfpm_add_event(without_cb, "g", times[i], all, 7, NULL, NULL);
-        assert(notified >= 0 && notified == silent);
-        bishfpm_stats_t x, y;
-        bishfpm_get_stats(with_cb, &x);
-        bishfpm_get_stats(without_cb, &y);
-        assert(x.triggers_emitted == y.triggers_emitted);
-        assert(x.triggers_suppressed == y.triggers_suppressed);
-        assert(x.cooldown_saturation == y.cooldown_saturation);
-        assert(x.candidates_evaluated == y.candidates_evaluated);
-        assert(x.callbacks_delivered == oracle.calls &&
-               y.callbacks_delivered == 0);
-        delivered += notified;
-        suppressed += x.triggers_suppressed > 0;
-      }
-      if (filter == 2)
-        assert(oracle.calls == 0);
-      else
-        assert(oracle.calls > 0);
-      bishfpm_free(with_cb);
-      bishfpm_free(without_cb);
     }
   }
   assert(delivered && suppressed);
 }
 
 static void test_preparation_length_paths(void) {
-  const size_t lengths[][4] = {{10, 11, 12, 13}, {80, 81, 200, 201}};
-  for (size_t row = 0; row < 2; row++) {
-    char names[4][BISHFPM_MAX_ITEM_LEN];
-    const char *items[4];
-    for (size_t i = 0; i < 4; i++) {
-      memset(names[i], 'a' + (int)i, lengths[row][i]);
-      names[i][lengths[row][i]] = 0;
-      items[i] = names[i];
-    }
-    for (unsigned order = 2; order <= 4; order++) {
+  char names[18][BISHFPM_MAX_ITEM_LEN];
+  const char *items[18];
+  for (size_t i = 0; i < 18; i++) {
+    memset(names[i], 'a' + (int)i, 250);
+    names[i][250] = 0;
+    items[i] = names[i];
+  }
+  /* 16 * 250 + 15 = 4015 < 4096 fits; 18 * 250 + 17 = 4517 >= 4096 overflows */
+  for (unsigned count = 16; count <= 18; count += 2) {
+    for (unsigned order = 14; order <= 18; order += 2) {
       bishfpm_config_t c;
       bishfpm_config_default(&c);
       c.item_rate_threshold = c.min_pattern_rate = c.promotion_fraction = 0;
+      c.surge_mode = BISHFPM_SURGE_NONE;
       c.min_itemset_order = 2;
       c.max_itemset_order = order;
       c.trigger_cooldown_ms = 0;
       bishfpm_t *e = bishfpm_create(&c);
       assert(e);
-      int expected = order == 2 ? 6 : order == 3 ? 10 : row ? -1 : 11;
-      assert(bishfpm_add_event(e, "g", 1000, items, 4, NULL, NULL) == expected);
+      int expected = count > order ? -1 : count == 18 ? -1 : 1;
+      assert(bishfpm_add_event(e, "g", 1000, items, count, NULL, NULL) ==
+             expected);
       assert(bishfpm_group_rate(e, "g", 1000) == (expected >= 0));
       if (expected >= 0) {
-        for (size_t i = 0; i < 4; i++)
+        for (size_t i = 0; i < count; i++)
           assert(bishfpm_item_rate(e, "g", items[i], 1000) == 1);
       }
       bishfpm_free(e);
@@ -881,7 +945,7 @@ int main(void) {
   test_f14_config_validation();
   test_f15_counter_precision();
   test_max_groups_and_stats();
-  test_max_items_and_loss_guard_and_seeds();
+  test_loss_guard_and_seeds();
   test_f03_f13_atomicity_and_limits();
   test_f08_late_arrival_consistency();
   test_f04_late_arrival_cooldown_retention();
