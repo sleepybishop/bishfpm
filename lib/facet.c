@@ -918,7 +918,7 @@ double facet_table_query(const facet_table_t *tbl, const char *key,
 
 size_t facet_table_prune(facet_table_t *tbl, uint64_t now, double fast_half,
                          double slow_half, double min_rate) {
-  if (!tbl)
+  if (!tbl || !tbl->sketch_width)
     return 0;
   size_t removed = 0;
   for (uint32_t bi = 0; bi < tbl->max_facets; bi++) {

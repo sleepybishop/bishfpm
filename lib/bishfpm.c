@@ -786,7 +786,7 @@ static bool cooldown_str_reserve(bishfpm_group_t *grp, size_t need,
   char *next = memory_malloc(grp->budget, new_cap);
   if (!next)
     return false;
-  if (grp->cooldown_str_used)
+  if (grp->cooldown_str && grp->cooldown_str_used)
     memcpy(next, grp->cooldown_str, grp->cooldown_str_used);
   memory_free(grp->budget, grp->cooldown_str, grp->cooldown_str_cap);
   grp->cooldown_str = next;

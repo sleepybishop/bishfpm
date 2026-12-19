@@ -336,11 +336,13 @@ static bool pool_grow(intersect_index_t *idx, bool is_items,
 }
 
 static bool inv_grow(intersect_index_t *idx) {
-  if (idx->inv_cap >= idx->inv_max_cap)
+  if (!idx->inv_cap || idx->inv_cap >= idx->inv_max_cap)
     return false;
   size_t new_cap = (size_t)idx->inv_cap * 2;
   if (new_cap > idx->inv_max_cap)
     new_cap = idx->inv_max_cap;
+  if (!new_cap)
+    return false;
   uint64_t *new_hashes = memory_calloc(idx->budget, new_cap, sizeof(uint64_t));
   if (!new_hashes)
     return false;
