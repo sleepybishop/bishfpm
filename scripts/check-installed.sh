@@ -135,7 +135,7 @@ if nm -D --defined-only "$stage/usr/lib/libbishfpm.so" | \
   exit 1
 fi
 soname=$(readelf -d "$stage/usr/lib/libbishfpm.so" | sed -n 's/.*(SONAME).*\[\(.*\)\].*/\1/p')
-expected_soversion="${1:-$(sed -n 's/^SOVERSION[[:space:]]*=[[:space:]]*//p' Makefile 2>/dev/null || echo 0.3)}"
+expected_soversion="${1:-$(sed -n 's/^SOVERSION[[:space:]]*=[[:space:]]*//p' Makefile 2>/dev/null || echo 0.4)}"
 test "$soname" = "libbishfpm.so.$expected_soversion"
 test "$(readlink "$stage/usr/lib/libbishfpm.so")" = "$soname"
 test -f "$stage/usr/lib/$soname"

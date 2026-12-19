@@ -26,7 +26,6 @@ typedef struct {
   double genitor_lower; /* max live support of a strict resident superset */
   double
       inherited_lower; /* separate decayed inherited support (not in store) */
-  double live_genitor; /* resolved live parent support after pass 1 */
   uint64_t genitor_hash;
   uint32_t genitor_slot;
   bool genitor_covered;
@@ -40,6 +39,7 @@ intersect_new(uint32_t capacity, uint32_t max_order, uint64_t hash_seed,
               bishfpm_memory_budget_t *budget);
 BISHFPM_PRIVATE void intersect_free(intersect_index_t *idx);
 BISHFPM_PRIVATE size_t intersect_current_bytes(const intersect_index_t *idx);
+/* high-water upper bound on indexed order, used only as a search guard */
 BISHFPM_PRIVATE uint16_t intersect_max_item_count(const intersect_index_t *idx);
 
 /* insert or refresh a resident pattern in the shadow intersection index */
@@ -47,7 +47,7 @@ BISHFPM_PRIVATE void
 intersect_upsert(intersect_index_t *idx, const store_t *store,
                  const char *pattern, size_t pattern_len, uint64_t pattern_hash,
                  const uint64_t *item_hashes, const uint16_t *item_offsets,
-                 const uint16_t *item_lengths, uint16_t item_count, double rate,
+                 const uint16_t *item_lengths, uint16_t item_count,
                  double store_lower, double inherited_lower,
                  bool genitor_covered, uint64_t now, double half_life);
 

@@ -164,6 +164,7 @@ Start with `bishfpm_config_default`, then adjust what your workload needs:
 | `facet_delimiter` | `'='` | Facet prefix separator for per-facet FSS summaries (`'\0'` = single facet) |
 | `max_facets_per_group` / `facet_capacity` | `64` / `32` | Per-group facets and top-k entries per facet |
 | `intersection_capacity` / `max_intersections_per_event` | `128` / `16` | Shadow index size and per-event intersection cap |
+| `enable_genitor_inheritance` | `false` | Allow a newly tracked subset to use earlier support from a resident superset for alerts |
 | `topk_k` | `64` | Resident pattern capacity per group (and cooldown sizing) |
 | `max_memory_bytes` | `256 MiB` | Library allocation budget |
 
@@ -180,12 +181,38 @@ rejecting events atomically if a required reservation is denied. See
 [`include/bishfpm.h`](include/bishfpm.h) and [`docs/DESIGN.md`](docs/DESIGN.md)
 for details.
 
+### Experimental genitor inheritance
+
+Suppose a burst starts with `{a,b,c,x}` and then loses `x`. Stage 2 may have
+tracked only the larger pattern. Set `cfg.enable_genitor_inheritance = true;`
+before creating the engine to let `{a,b,c}` use that earlier evidence when
+it first enters the store. Ordinary intersections work with the option off.
+Both intersection limits must be positive for inheritance to take effect.
+
+In a callback, `pattern_rate`, `pattern_upper_bound` and `pattern_error`
+still describe the store's evaluated updates. The engine adds
+`inherited_lower_bound` to `pattern_rate` to get `effective_pattern_rate`,
+which drives alert thresholds, share, lift and suppression. A callback can
+therefore fire with `pattern_rate` below `min_pattern_rate`. The
+[design guide](docs/DESIGN.md#genitor-inheritance) explains how evidence
+decays and when it can be lost.
+
+SS, FSS, USS, WavingSketch and the exact store example support this option.
+HeavyKeeper ignores it because its raw estimates cannot establish earlier
+matching support. Dense overlaps can increase both processing time and repeat
+alerts; pair this option with a positive `subsumption_ratio` when overlapping
+variants are expected, and compare workloads with `./t/00util/bench_genitor`
+before enabling it.
+
+**Upgrading to 0.4** requires rebuilding consumers and plugins against the new
+headers. The layouts of `bishfpm_config_t` and `bishfpm_trigger_t` have grown.
+
 ## Choosing a store
 
 All streaming engines share the same two-stage wide coalescing pipeline and
-canonical text pattern representation (`<= BISHFPM_MAX_PATTERN_LEN`), differing
-only in how Stage 2 retains and estimates pattern counts. Additional backends
-integrate through the optional v2 descriptor API without changing mining policy.
+canonical text pattern representation (`<= BISHFPM_MAX_PATTERN_LEN`). The
+store's capabilities determine what evidence is available for alerts. Additional
+backends integrate through the optional v2 descriptor API.
 
 - **Space-Saving (`BISHFPM_STORE_SS`, default):** Deterministic min-counter
   replacement with certified resident lower/upper bounds and compactable
@@ -259,7 +286,10 @@ covering the florist red-tulip waves (`item=red_tulips, ship_country=DK` and
 `campaign=weekend, item=red_tulips, ship_country=DK`) and the toy storefront
 surge (`channel=live_stream, device=mobile, item=labubu_doll, ship_country=KR`).
 Run `./t/00util/bench_wide` to benchmark 36-field wide events with 9-item bursts
-across all five pattern stores.
+across all five pattern stores. Run `./t/00util/bench_genitor` for a paired
+SS/FSS comparison with Stage 1 enabled. It reports burst recall, time to first
+alert, exact shared-pattern recall and latency, extra alerts, candidate counts
+and throughput. See [benchmark definitions](docs/DESIGN.md#measuring-inheritance).
 
 `examples/stream_tsv` schedules pruning only after accepted records, so rejected
 timestamps cannot expire valid history. Applications that need to reclaim

@@ -336,9 +336,11 @@ static void lazy_evidence(void) {
 }
 int main(void) {
   bishfpm_wavingsketch_options_t s = {1, 16};
-  check_heuristic_capabilities(
-      d, BISHFPM_STORE_HEURISTIC_ESTIMATES | BISHFPM_STORE_ALERT_EVIDENCE, &s,
-      sizeof(s));
+  check_heuristic_capabilities(d,
+                               BISHFPM_STORE_HEURISTIC_ESTIMATES |
+                                   BISHFPM_STORE_ALERT_EVIDENCE |
+                                   BISHFPM_STORE_GENITOR_INHERITANCE,
+                               &s, sizeof(s));
   primitives();
   reference_replay();
   lazy_evidence();

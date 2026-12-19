@@ -11,6 +11,13 @@ static void alert(const char *g, const bishfpm_trigger_t *t, void *ud) {
   (void)g;
   int heuristic = ud ? *(const int *)ud : 0;
   assert(isfinite(t->pattern_rate) && isfinite(t->group_rate));
+  assert(t->inherited_lower_bound >= 0 && isfinite(t->effective_pattern_rate));
+  assert(t->effective_pattern_rate ==
+         t->pattern_rate + t->inherited_lower_bound);
+  if (!heuristic) {
+    assert(isfinite(t->pattern_upper_bound) && isfinite(t->pattern_error));
+    assert(t->pattern_rate <= t->pattern_upper_bound);
+  }
   assert(t->pattern_rate >= 0 && (heuristic || t->rate_fraction <= 1.000001));
   assert(memchr(t->pattern, 0, sizeof(t->pattern)));
 }
@@ -23,6 +30,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   bishfpm_config_t c;
   bishfpm_config_default(&c);
   c.max_groups = 4;
+  c.enable_genitor_inheritance = (selector & 8) != 0;
   c.topk_k = 8;
   c.max_event_items = 8;
   c.item_rate_threshold = c.min_pattern_rate = c.promotion_fraction = 0;

@@ -23,7 +23,23 @@ Each descriptor uses `BISHFPM_STORE_TEXT` and selects one estimate mode:
 | `BISHFPM_STORE_TEXT` | Implements `update_text` / `query_text` over canonical NUL-terminated itemsets (`<= BISHFPM_MAX_PATTERN_LEN`). Advertises supported orders (`1..BISHFPM_MAX_ITEMSET_ORDER`) in `plan`. |
 | `BISHFPM_STORE_RESIDENT_BOUNDS` | Certified interval store (`0 <= lower <= upper`, finite, `known = 1`). Optional `BISHFPM_STORE_ABSENT_BOUNDS` when absent keys also have certified upper bounds. |
 | `BISHFPM_STORE_HEURISTIC_ESTIMATES` | Uncertified estimate store (`known = 0`, `lower = 0`, finite `upper >= 0`). Public bounds report `known = 0` with `[0, +infinity]`. |
-| `BISHFPM_STORE_ALERT_EVIDENCE` | Requires `BISHFPM_STORE_HEURISTIC_ESTIMATES`. `upper` holds the discovery estimate; `lower` holds decayed matching-update mass since the resident's latest admission (used for promotion, lift, closure/subset suppression, and callback `pattern_rate`). |
+| `BISHFPM_STORE_ALERT_EVIDENCE` | Requires `BISHFPM_STORE_HEURISTIC_ESTIMATES`. `upper` holds the discovery estimate. `lower` holds decayed matching-update mass since the resident's latest admission and supplies callback `pattern_rate`. |
+| `BISHFPM_STORE_GENITOR_INHERITANCE` | Requires `BISHFPM_STORE_RESIDENT_BOUNDS` or `BISHFPM_STORE_ALERT_EVIDENCE`. Allows the engine to use strict superset evidence when `cfg.enable_genitor_inheritance` is true. |
+
+### Supporting genitor inheritance
+
+The exact example, USS and WavingSketch advertise the capability. HeavyKeeper
+supplies only heuristic estimates and is ineligible. A descriptor without the
+capability keeps its existing alert policy even when the engine option is on.
+
+Return only store counts from `update_text` and `query_text`. The host uses
+the admission outcome to decide when to capture earlier support and accounts
+for history already covered by the store. The host tracks that evidence
+separately in its bounded index. Callback `inherited_lower_bound` reports the
+additional amount, and `effective_pattern_rate` is its sum with `pattern_rate`.
+The engine uses this sum for promotion, share, lift, closure and subset
+suppression. Store certification and public queries are unchanged. See
+[genitor inheritance](DESIGN.md#genitor-inheritance) for decay and eviction.
 
 ## Keys, time, and update outcomes
 

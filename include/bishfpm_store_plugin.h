@@ -33,9 +33,11 @@ extern "C" {
 #define BISHFPM_STORE_ALERT_EVIDENCE UINT64_C(16)
 /* requires RESIDENT_BOUNDS or ALERT_EVIDENCE. opts into host-side strict
  * superset lower-bound inheritance for promotion, lift, closure, and subset
- * suppression. alerts carrying inherited mass report INFINITY for
- * pattern_upper_bound and pattern_error; bishfpm_pattern_bounds stays strictly
- * store-certified. */
+ * suppression when config.enable_genitor_inheritance is also true. the bit
+ * advertises support; neither it nor the config flag alone enables inheritance.
+ * callback pattern_rate/upper/error retain store semantics; additional support
+ * is reported in inherited_lower_bound and effective_pattern_rate.
+ * bishfpm_pattern_bounds stays strictly store-certified. */
 #define BISHFPM_STORE_GENITOR_INHERITANCE UINT64_C(32)
 
 typedef struct {

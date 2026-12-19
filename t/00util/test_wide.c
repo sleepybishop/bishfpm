@@ -66,19 +66,35 @@ typedef struct {
   uint32_t max_order;
   const char *expected;
   double last_exact_rate;
+  double last_store_rate;
+  double last_inherited;
   double last_exact_upper;
   double last_exact_error;
+  bishfpm_t *check_bounds;
 } capture_t;
 
 static void capture_cb(const char *grp, const bishfpm_trigger_t *t, void *ud) {
-  (void)grp;
   capture_t *cap = ud;
+  if (cap->check_bounds) {
+    bishfpm_count_bounds_t b;
+    assert(bishfpm_pattern_bounds(cap->check_bounds, grp, t->pattern,
+                                  t->timestamp, &b));
+    assert(b.known && b.resident && t->pattern_rate == b.lower);
+    assert(t->pattern_upper_bound == b.upper);
+    assert(t->pattern_error == b.upper - b.lower);
+  }
   cap->total++;
   if (t->item_count > cap->max_order)
     cap->max_order = t->item_count;
   if (cap->expected && strcmp(t->pattern, cap->expected) == 0) {
     cap->exact_match++;
-    cap->last_exact_rate = t->pattern_rate;
+    cap->last_exact_rate = t->effective_pattern_rate;
+    cap->last_store_rate = t->pattern_rate;
+    cap->last_inherited = t->inherited_lower_bound;
+    assert(fabs(t->effective_pattern_rate - t->pattern_rate -
+                t->inherited_lower_bound) < 1e-6);
+    assert(fabs(t->rate_fraction - t->effective_pattern_rate / t->group_rate) <
+           1e-6);
     cap->last_exact_upper = t->pattern_upper_bound;
     cap->last_exact_error = t->pattern_error;
   }
@@ -2370,6 +2386,109 @@ static void test_burst_prune_preserves_baseline(void) {
   }
 }
 
+/* engine opt-in applies equally to built-in certified and evidence stores;
+ * ordinary intersections continue to accumulate with inheritance disabled */
+static void test_genitor_opt_in(void) {
+  const backend_kind_t backends[] = {BACKEND_SS, BACKEND_FSS, BACKEND_USS,
+                                     BACKEND_WS};
+  for (size_t bi = 0; bi < sizeof(backends) / sizeof(backends[0]); bi++) {
+    for (int enabled = 0; enabled < 2; enabled++) {
+      bishfpm_config_t c;
+      bishfpm_config_default(&c);
+      assert(!c.enable_genitor_inheritance);
+      c.enable_genitor_inheritance = enabled;
+      c.ewma_half_life_ms = 1000.0;
+      c.surge_mode = BISHFPM_SURGE_NONE;
+      c.item_rate_threshold = 0;
+      c.min_pattern_rate = 5;
+      c.promotion_fraction = 0;
+      c.closure_ratio = 0;
+      c.subsumption_ratio = 0;
+      c.trigger_cooldown_ms = 0;
+      c.max_groups = 1;
+      bishfpm_t *e =
+          create_backend(backends[bi], &c, BISHFPM_MEMORY_CONSERVATIVE);
+      assert(e);
+      capture_t cap = {0};
+      if (backends[bi] == BACKEND_SS || backends[bi] == BACKEND_FSS)
+        cap.check_bounds = e;
+      cap.expected = "a\037b\037c";
+      const char *tags[] = {"x1", "x2", "x3", "x4", "x5"};
+      for (int i = 0; i < 5; i++) {
+        const char *ev[] = {"a", "b", "c", tags[i]};
+        assert(bishfpm_add_event(e, "g", 1000, ev, 4, capture_cb, &cap) >= 0);
+      }
+      assert(cap.exact_match == enabled);
+      if (enabled) {
+        assert(fabs(cap.last_exact_rate - 5) < 1e-6);
+        assert(fabs(cap.last_store_rate - 4) < 1e-6);
+      }
+      const char *core[] = {"a", "b", "c"};
+      assert(bishfpm_add_event_weighted(e, "g", 2000, core, 3, 5, capture_cb,
+                                        &cap) >= 0);
+      assert(cap.exact_match == 1 + enabled);
+      assert(fabs(cap.last_store_rate - 7) < 1e-6);
+      assert(fabs(cap.last_inherited - (enabled ? 0.5 : 0)) < 1e-6);
+      bishfpm_count_bounds_t b;
+      assert(bishfpm_pattern_bounds(e, "g", cap.expected, 2000, &b));
+      if (cap.check_bounds) {
+        assert(b.known && fabs(b.lower - cap.last_store_rate) < 1e-6);
+        assert(fabs(b.upper - cap.last_exact_upper) < 1e-6);
+      } else {
+        assert(!b.known && isinf(cap.last_exact_upper));
+      }
+      bishfpm_free(e);
+    }
+  }
+}
+
+/* at equal overlap the budget goes to the highest store support. counting
+ * the 10 inherited occurrences would incorrectly move AB ahead of DE */
+static void test_genitor_candidate_priority(void) {
+  for (int enabled = 0; enabled < 2; enabled++) {
+    bishfpm_config_t c;
+    bishfpm_config_default(&c);
+    c.enable_genitor_inheritance = enabled;
+    c.max_intersections_per_event = 1;
+    c.surge_mode = BISHFPM_SURGE_NONE;
+    c.item_rate_threshold = 0.0;
+    bishfpm_t *e = bishfpm_create(&c);
+    assert(e);
+    const char *abc[] = {"a", "b", "c"};
+    const char *ab[] = {"a", "b"};
+    const char *de[] = {"d", "e"};
+    const char *abde[] = {"a", "b", "d", "e"};
+    assert(bishfpm_add_event_weighted(e, "g", 0, abc, 3, 10, NULL, NULL) >= 0);
+    assert(bishfpm_add_event_weighted(e, "g", 0, ab, 2, 2, NULL, NULL) >= 0);
+    assert(bishfpm_add_event_weighted(e, "g", 0, de, 2, 11, NULL, NULL) >= 0);
+    assert(bishfpm_add_event(e, "g", 0, abde, 4, NULL, NULL) >= 0);
+    bishfpm_count_bounds_t b;
+    assert(bishfpm_pattern_bounds(e, "g", "a\037b", 0, &b));
+    assert(b.known && b.lower == 2 && b.upper == 2);
+    assert(bishfpm_pattern_bounds(e, "g", "d\037e", 0, &b));
+    assert(b.known && b.lower == 12 && b.upper == 12);
+    bishfpm_free(e);
+
+    /* ABC leaves the store but still owns slot 0. a parent-only lookup
+     * while admitting AB must not free that slot and put AB ahead of DE
+     * when they tie for the sole intersection on the next event */
+    bishfpm_store_descriptor_t desc = make_mock_desc();
+    desc.capabilities |= BISHFPM_STORE_GENITOR_INHERITANCE;
+    mock_store_t mock = {.ghost = "a\037b\037c"};
+    mock_store_t *mp = &mock;
+    e = bishfpm_create_with_store(&c, NULL, &desc, &mp, sizeof(mp));
+    assert(e);
+    assert(bishfpm_add_event(e, "g", 0, abc, 3, NULL, NULL) >= 0);
+    assert(bishfpm_add_event(e, "g", 0, de, 2, NULL, NULL) >= 0);
+    mock.hide_ghost = 1;
+    assert(bishfpm_add_event(e, "g", 0, ab, 2, NULL, NULL) >= 0);
+    assert(bishfpm_add_event(e, "g", 0, abde, 4, NULL, NULL) >= 0);
+    assert(bishfpm_pattern_bounds(e, "g", "d\037e", 0, &b));
+    assert(b.known && b.lower == 2 && b.upper == 2);
+    bishfpm_free(e);
+  }
+}
+
 /* genitor lower-bound inheritance: separated from certified bounds, comparable
  * closure suppression, parent identity preservation, full parent collection at
  * max_intersections_per_event, and minimum-order root inheritance */
@@ -2380,6 +2499,7 @@ static void test_genitor_inheritance(void) {
   for (int use_fss = 0; use_fss < 2; use_fss++) {
     bishfpm_config_t c;
     bishfpm_config_default(&c);
+    c.enable_genitor_inheritance = true;
     c.ewma_half_life_ms = 1000000.0;
     c.surge_mode = BISHFPM_SURGE_NONE;
     c.item_rate_threshold = 0.0;
@@ -2403,7 +2523,10 @@ static void test_genitor_inheritance(void) {
     assert(bishfpm_add_event(e, "g", 1000, ev5, 4, capture_cb, &cap) == 1);
     assert(cap.exact_match == 1);
     assert(fabs(cap.last_exact_rate - 5.0) < 1e-6);
-    assert(isinf(cap.last_exact_upper) && isinf(cap.last_exact_error));
+    assert(fabs(cap.last_store_rate - 4.0) < 1e-6);
+    assert(fabs(cap.last_inherited - 1.0) < 1e-6);
+    assert(fabs(cap.last_exact_upper - 4.0) < 1e-6 &&
+           cap.last_exact_error == 0.0);
     bishfpm_count_bounds_t b;
     assert(bishfpm_pattern_bounds(e, "g", "a\037b\037c", 1000, &b) && b.known &&
            b.resident && fabs(b.lower - 4.0) < 1e-6 &&
@@ -2417,6 +2540,7 @@ static void test_genitor_inheritance(void) {
        bi++) {
     bishfpm_config_t c;
     bishfpm_config_default(&c);
+    c.enable_genitor_inheritance = true;
     c.ewma_half_life_ms = 1000000.0;
     c.surge_mode = BISHFPM_SURGE_NONE;
     c.item_rate_threshold = 0.0;
@@ -2447,7 +2571,7 @@ static void test_genitor_inheritance(void) {
     assert(bishfpm_add_event(e, "g", 1000, v2, 4, capture_cb, &cap) == 1);
     assert(cap.exact_match == 1);
     assert(fabs(cap.last_exact_rate - 12.0) < 1e-6);
-    assert(isinf(cap.last_exact_upper));
+    assert(fabs(cap.last_exact_upper - cap.last_store_rate) < 1e-6);
     assert(bishfpm_pattern_bounds(e, "g", "a\037b\037c", 1000, &b) && b.known &&
            b.resident && fabs(b.lower - 2.0) < 1e-6 &&
            fabs(b.upper - 2.0) < 1e-6);
@@ -2459,6 +2583,7 @@ static void test_genitor_inheritance(void) {
   {
     bishfpm_config_t c;
     bishfpm_config_default(&c);
+    c.enable_genitor_inheritance = true;
     c.ewma_half_life_ms = 1000000.0;
     c.surge_mode = BISHFPM_SURGE_NONE;
     c.item_rate_threshold = 0.0;
@@ -2494,6 +2619,7 @@ static void test_genitor_inheritance(void) {
   {
     bishfpm_config_t c;
     bishfpm_config_default(&c);
+    c.enable_genitor_inheritance = true;
     c.ewma_half_life_ms = 1000000.0;
     c.surge_mode = BISHFPM_SURGE_NONE;
     c.item_rate_threshold = 0.0;
@@ -2523,13 +2649,14 @@ static void test_genitor_inheritance(void) {
   }
 
   /* 5) genitor closure only runs with comparable support:
-   * 5a) plugins without GENITOR_INHERITANCE (HeavyKeeper, USS, WavingSketch)
+   * 5a) plugins without GENITOR_INHERITANCE (HeavyKeeper)
    *     retain their v2 contract and must not suppress post-shift alerts
    *     against an incomparable parent count */
-  const backend_kind_t non_genitor[] = {BACKEND_HK, BACKEND_USS, BACKEND_WS};
+  const backend_kind_t non_genitor[] = {BACKEND_HK};
   for (size_t bi = 0; bi < sizeof(non_genitor) / sizeof(non_genitor[0]); bi++) {
     bishfpm_config_t c;
     bishfpm_config_default(&c);
+    c.enable_genitor_inheritance = true;
     c.ewma_half_life_ms = 1000000.0;
     c.surge_mode = BISHFPM_SURGE_NONE;
     c.item_rate_threshold = 0.0;
@@ -2560,6 +2687,7 @@ static void test_genitor_inheritance(void) {
   {
     bishfpm_config_t c;
     bishfpm_config_default(&c);
+    c.enable_genitor_inheritance = true;
     c.ewma_half_life_ms = 1000000.0;
     c.surge_mode = BISHFPM_SURGE_NONE;
     c.item_rate_threshold = 0.0;
@@ -2604,6 +2732,7 @@ static void test_genitor_inheritance(void) {
   {
     bishfpm_config_t c;
     bishfpm_config_default(&c);
+    c.enable_genitor_inheritance = true;
     c.ewma_half_life_ms = 1000000.0;
     c.surge_mode = BISHFPM_SURGE_NONE;
     c.item_rate_threshold = 0.0;
@@ -2641,12 +2770,13 @@ static void test_genitor_inheritance(void) {
   {
     bishfpm_config_t c;
     bishfpm_config_default(&c);
+    c.enable_genitor_inheritance = true;
     c.ewma_half_life_ms = 1000000.0;
     c.surge_mode = BISHFPM_SURGE_NONE;
     c.item_rate_threshold = 0.0;
     c.min_pattern_rate = 5.0;
     c.promotion_fraction = 0.0;
-    c.closure_ratio = 0.90;
+    c.closure_ratio = 0.45;
     c.max_intersections_per_event = 1;
     c.trigger_cooldown_ms = 60000;
     c.max_groups = 1;
@@ -2658,16 +2788,18 @@ static void test_genitor_inheritance(void) {
       assert(bishfpm_add_event(e, "g", 1000, v1, 4, NULL, NULL) >= 0);
     capture_t cap = {0};
     cap.expected = "a\037b\037c";
-    /* event 1 of v2: {a,b,c} gets effective 21 (suppressed by v1=20) */
-    assert(bishfpm_add_event(e, "g", 1000, v2, 4, capture_cb, &cap) == 0);
-    /* event 2 of v2: {a,b,c} (rate 21, exact subset) sorts ahead of v1 (rate
-     * 20, strict superset) and fills max_intersections_per_event=1; continuing
-     * the scan still attaches v1=20 so effective 22 remains suppressed */
-    assert(bishfpm_add_event(e, "g", 1000, v2, 4, capture_cb, &cap) == 0);
-    /* event 3 of v2: effective 23 clears 20 < 0.9*23 and alerts */
+    /* the core has 21 direct updates plus 20 inherited. its store count
+     * sorts ahead of v1=20 and fills the single intersection slot. the
+     * later v1 hit must still suppress the core through effective count 44 */
+    const char *core[] = {"a", "b", "c"};
+    assert(bishfpm_add_event_weighted(e, "g", 1000, core, 3, 21, capture_cb,
+                                      &cap) == 0);
+    for (int i = 0; i < 3; i++)
+      assert(bishfpm_add_event(e, "g", 1000, v2, 4, capture_cb, &cap) == 0);
+    /* 20 < 0.45 * 45 */
     assert(bishfpm_add_event(e, "g", 1000, v2, 4, capture_cb, &cap) == 1);
-    assert(cap.exact_match == 1);
-    assert(fabs(cap.last_exact_rate - 23.0) < 1e-6);
+    assert(cap.exact_match == 1 && cap.last_store_rate == 25.0);
+    assert(cap.last_exact_rate == 45.0);
     bishfpm_free(e);
   }
 
@@ -2676,6 +2808,7 @@ static void test_genitor_inheritance(void) {
   {
     bishfpm_config_t c;
     bishfpm_config_default(&c);
+    c.enable_genitor_inheritance = true;
     c.ewma_half_life_ms = 1000000.0;
     c.surge_mode = BISHFPM_SURGE_NONE;
     c.item_rate_threshold = 0.0;
@@ -2710,11 +2843,12 @@ static void test_genitor_inheritance(void) {
     bishfpm_free(e);
   }
 
-  /* 9) subsumption uses the current event's subset support from candidates[]
-   * even when pass 1.75 evicts that subset from a tiny intersect index */
-  {
+  /* 9) inherited support must not protect a weak store entry from eviction;
+   * when capacity retains it, pass 2 uses its current candidate support. */
+  for (unsigned capacity = 2; capacity <= 3; capacity++) {
     bishfpm_config_t c;
     bishfpm_config_default(&c);
+    c.enable_genitor_inheritance = true;
     c.ewma_half_life_ms = 1000000.0;
     c.surge_mode = BISHFPM_SURGE_NONE;
     c.item_rate_threshold = 0.0;
@@ -2723,7 +2857,7 @@ static void test_genitor_inheritance(void) {
     c.promotion_fraction = 0.0;
     c.closure_ratio = 0.90;
     c.subsumption_ratio = 0.50;
-    c.intersection_capacity = 2;
+    c.intersection_capacity = capacity;
     c.trigger_cooldown_ms = 60000;
     c.max_groups = 1;
     bishfpm_t *e = bishfpm_create(&c);
@@ -2741,28 +2875,28 @@ static void test_genitor_inheritance(void) {
     assert(bishfpm_add_event(e, "g", 1000, v2, 4, capture_cb, &cap) == 0);
     assert(bishfpm_add_event(e, "g", 1000, v2, 4, capture_cb, &cap) == 1);
     assert(cap.exact_match == 1 && fabs(cap.last_exact_rate - 12.0) < 1e-6);
-    /* fill the 2nd intersect slot with {d,e,z}=50 (leaving {a,b,c}=12 and
-     * {d,e,z}=50 in the 2-slot index) */
+    /* admit {d,e,z}=50; at capacity 2 its store count displaces the
+     * weak certified subset, while capacity 3 preserves that subset */
     assert(bishfpm_add_event_weighted(e, "g", 1000, dez, 3, 50, NULL, NULL) >=
            0);
-    /* {a,b,c,d,e} weight 5 collects cands[0]={a,b,c,d,e}(5),
-     * cands[1]={a,b,c}(7+10=17), cands[2]={d,e}(5+50=55); upserting cands[2]
-     * evicts {a,b,c} from the 2-slot index, yet pass-2 subsumption must still
-     * see cands[1]=17 and suppress {a,b,c,d,e} (5 < 0.5*17, vs 5 >= 0.5*7) */
+    /* with three slots the active subset remains indexed at certified 2
+     * plus inherited 10; this event raises it to 17 and subsumes the root.
+     * with two slots, only certified support remains available */
     capture_t cap_sup = {0};
     cap_sup.expected = "a\037b\037c\037d\037e";
     assert(bishfpm_add_event_weighted(e, "g", 1000, abcde, 5, 5, capture_cb,
                                       &cap_sup) >= 0);
-    assert(cap_sup.exact_match == 0);
+    assert(cap_sup.exact_match == (capacity == 2 ? 1 : 0));
     bishfpm_free(e);
   }
 
   /* 10) active-cooldown subset NOT in cands[] (capped out by
    * max_intersections_per_event) keeps its inherited support in grp->intersect
    * through pass-2 subsumption because intersect_upsert runs after pass 2 */
-  {
+  for (unsigned capacity = 2; capacity <= 3; capacity++) {
     bishfpm_config_t c;
     bishfpm_config_default(&c);
+    c.enable_genitor_inheritance = true;
     c.ewma_half_life_ms = 1000000.0;
     c.surge_mode = BISHFPM_SURGE_NONE;
     c.item_rate_threshold = 0.0;
@@ -2771,7 +2905,7 @@ static void test_genitor_inheritance(void) {
     c.promotion_fraction = 0.0;
     c.closure_ratio = 0.90;
     c.subsumption_ratio = 0.50;
-    c.intersection_capacity = 2;
+    c.intersection_capacity = capacity;
     c.max_intersections_per_event = 1;
     c.trigger_cooldown_ms = 60000;
     c.max_groups = 1;
@@ -2779,8 +2913,8 @@ static void test_genitor_inheritance(void) {
     assert(e != NULL);
     const char *v1[] = {"a", "b", "x1"};
     const char *v2[] = {"a", "b", "x2"};
-    const char *abcz[] = {"a", "b", "c", "z"};
-    const char *abcd[] = {"a", "b", "c", "d"};
+    const char *cde[] = {"c", "d", "e"};
+    const char *abcde[] = {"a", "b", "c", "d", "e"};
     for (int i = 0; i < 10; i++)
       assert(bishfpm_add_event(e, "g", 1000, v1, 3, NULL, NULL) >= 0);
     /* 2x v2 -> {a,b} alerts at effective 12 (certified 2 + inherited 10) and
@@ -2790,19 +2924,20 @@ static void test_genitor_inheritance(void) {
     assert(bishfpm_add_event(e, "g", 1000, v2, 3, capture_cb, &cap) == 0);
     assert(bishfpm_add_event(e, "g", 1000, v2, 3, capture_cb, &cap) == 1);
     assert(cap.exact_match == 1 && fabs(cap.last_exact_rate - 12.0) < 1e-6);
-    /* place {a,b,c,z}=50 into the 2nd slot (index holds {a,b}=12, {a,b,c,z}=50)
-     */
-    assert(bishfpm_add_event_weighted(e, "g", 1000, abcz, 4, 50, NULL, NULL) >=
+    /* a disjoint triple takes the sole intersection slot on the next
+     * event. keep it below promotion so it cannot suppress the root */
+    assert(bishfpm_add_event_weighted(e, "g", 1000, cde, 3, 4, NULL, NULL) ==
            0);
-    /* {a,b,c,d} weight 5 with max_intersections_per_event=1 selects only
-     * cands[1]={a,b,c} (overlap 3 > 2), so {a,b} is NOT in cands[]; deferring
-     * intersect_upsert until after pass 2 keeps {a,b}=12 intact for subsumption
-     * (5 < 0.5*12, vs 5 >= 0.5*2 if {a,b} were evicted before pass 2) */
     capture_t cap_sup = {0};
-    cap_sup.expected = "a\037b\037c\037d";
-    assert(bishfpm_add_event_weighted(e, "g", 1000, abcd, 4, 5, capture_cb,
+    cap_sup.expected = "a\037b\037c\037d\037e";
+    assert(bishfpm_add_event_weighted(e, "g", 1000, abcde, 5, 5, capture_cb,
                                       &cap_sup) >= 0);
-    assert(cap_sup.exact_match == 0);
+    /* only capacity 3 retains the inherited 10. the capped-out pair has
+     * store count 2 in both cases, insufficient to suppress by itself */
+    bishfpm_count_bounds_t b;
+    assert(bishfpm_pattern_bounds(e, "g", cap.expected, 1000, &b));
+    assert(b.known && b.lower == 2.0 && b.upper == 2.0);
+    assert(cap_sup.exact_match == (capacity == 2 ? 1 : 0));
     bishfpm_free(e);
   }
 }
@@ -2836,6 +2971,8 @@ int main(void) {
   test_intersect_single_slot_128_items();
   test_closure_requires_live_residency();
   test_rejected_event_defers_intersect_eviction();
+  test_genitor_opt_in();
+  test_genitor_candidate_priority();
   test_genitor_inheritance();
   puts("test_wide passed.");
   return 0;

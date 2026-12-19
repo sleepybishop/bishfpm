@@ -14,11 +14,9 @@ typedef struct {
 
 typedef struct {
   uint64_t pattern_hash;
-  double last_rate;
   uint64_t last_seen_ms;
   double last_store_lower;
   double inherited_lower;
-  uint64_t inherited_time_ms;
   uint32_t str_off;
   uint32_t items_off;
   uint16_t item_count;
@@ -497,7 +495,7 @@ static double slot_inherited_at(const intersect_slot_t *s, uint64_t now,
                                 double half_life) {
   if (s->inherited_lower <= 0.0)
     return 0.0;
-  return decay_since(s->inherited_lower, s->inherited_time_ms, now, half_life);
+  return decay_since(s->inherited_lower, s->last_seen_ms, now, half_life);
 }
 
 static double slot_effective_lower(const intersect_slot_t *s,
@@ -527,7 +525,6 @@ static void evict_slot(intersect_index_t *idx, uint32_t s) {
   intersect_slot_t *slot = &idx->slots[s];
   if (!slot->occupied)
     return;
-  uint16_t old_order = slot->item_count;
   const intersect_item_t *items = idx->items_pool + slot->items_off;
   for (uint16_t i = 0; i < slot->item_count; i++)
     inv_clear_bit(idx, items[i].hash, s);
@@ -535,17 +532,10 @@ static void evict_slot(intersect_index_t *idx, uint32_t s) {
   slot->occupied = false;
   slot->last_store_lower = 0.0;
   slot->inherited_lower = 0.0;
-  slot->inherited_time_ms = 0;
   slot->genitor_covered = false;
   idx->count--;
-  if (old_order == idx->max_item_count) {
-    uint16_t max_ord = 0;
-    for (uint32_t i = 0; i < idx->capacity; i++) {
-      if (idx->slots[i].occupied && idx->slots[i].item_count > max_ord)
-        max_ord = idx->slots[i].item_count;
-    }
-    idx->max_item_count = max_ord;
-  }
+  /* keep a high-water bound: callers use it only to skip impossible parent
+   * searches. avoid an O(capacity) rescan on every largest-pattern eviction. */
 }
 
 static uint32_t pick_victim(const intersect_index_t *idx, const store_t *store,
@@ -563,7 +553,8 @@ static uint32_t pick_victim(const intersect_index_t *idx, const store_t *store,
       if (!qr.count.present)
         return i;
     }
-    double r = decay_since(s->last_rate, s->last_seen_ms, now, half_life);
+    double r =
+        decay_since(s->last_store_lower, s->last_seen_ms, now, half_life);
     if (!have_min || r < min_rate) {
       have_min = true;
       min_rate = r;
@@ -605,7 +596,7 @@ void intersect_upsert(intersect_index_t *idx, const store_t *store,
                       uint64_t pattern_hash, const uint64_t *item_hashes,
                       const uint16_t *item_offsets,
                       const uint16_t *item_lengths, uint16_t item_count,
-                      double rate, double store_lower, double inherited_lower,
+                      double store_lower, double inherited_lower,
                       bool genitor_covered, uint64_t now, double half_life) {
   if (!idx || !pattern || !pattern_len ||
       pattern_len >= BISHFPM_MAX_PATTERN_LEN || !item_count ||
@@ -617,11 +608,9 @@ void intersect_upsert(intersect_index_t *idx, const store_t *store,
                    : 0.0;
   uint32_t existing;
   if (slot_map_find(idx, pattern_hash, pattern, pattern_len, &existing)) {
-    idx->slots[existing].last_rate = rate;
     idx->slots[existing].last_seen_ms = now;
     idx->slots[existing].last_store_lower = sl;
     idx->slots[existing].inherited_lower = inh;
-    idx->slots[existing].inherited_time_ms = now;
     idx->slots[existing].genitor_covered = genitor_covered;
     return;
   }
@@ -656,11 +645,9 @@ void intersect_upsert(intersect_index_t *idx, const store_t *store,
 
   intersect_slot_t *slot = &idx->slots[target];
   slot->pattern_hash = pattern_hash;
-  slot->last_rate = rate;
   slot->last_seen_ms = now;
   slot->last_store_lower = sl;
   slot->inherited_lower = inh;
-  slot->inherited_time_ms = now;
   slot->genitor_covered = genitor_covered;
   slot->item_count = item_count;
   slot->pattern_len = (uint16_t)pattern_len;
@@ -816,6 +803,13 @@ size_t intersect_collect(const intersect_index_t *idx, const store_t *store,
     uint16_t ov = overlap[s];
     bool root_superset = false;
     if (ov >= e_count) {
+      /* repeated roots are common. a byte-identical key can produce
+       * neither a proper intersection nor a strict parent. */
+      if (slot->pattern_hash == candidates[0].hash &&
+          slot->pattern_len == candidates[0].pattern_len &&
+          memcmp(idx->str_pool + slot->str_off, candidates[0].pattern,
+                 slot->pattern_len) == 0)
+        continue;
       /* check strict superset R > E (and recover exact overlap if a hash
        * collision inflated ov above e_count) */
       uint16_t exact_k = exact_overlap_count(
@@ -838,17 +832,22 @@ size_t intersect_collect(const intersect_index_t *idx, const store_t *store,
       store_result_t q = store->config->ops->query_text(
           store, idx->str_pool + slot->str_off, now);
       if (!q.count.present) {
-        if (stale_out && stale_count && *stale_count < INTERSECT_MAX_CAP)
+        /* parent-only probes must not change which index slots are freed.
+         * slot order breaks ties when later intersections compete for space. */
+        if (!root_superset && stale_out && stale_count &&
+            *stale_count < INTERSECT_MAX_CAP)
           stale_out[(*stale_count)++] = s;
         continue;
       }
-      rate = slot_effective_lower(slot, q.count.lower, now, half_life);
+      rate = q.count.lower;
     } else {
-      rate = decay_since(slot->last_rate, slot->last_seen_ms, now, half_life);
+      rate = decay_since(slot->last_store_lower, slot->last_seen_ms, now,
+                         half_life);
     }
     if (root_superset) {
-      if (rate > candidates[0].genitor_lower) {
-        candidates[0].genitor_lower = rate;
+      double parent_rate = slot_effective_lower(slot, rate, now, half_life);
+      if (parent_rate > candidates[0].genitor_lower) {
+        candidates[0].genitor_lower = parent_rate;
         candidates[0].genitor_hash = slot->pattern_hash;
         candidates[0].genitor_slot = s;
       }
@@ -865,15 +864,18 @@ size_t intersect_collect(const intersect_index_t *idx, const store_t *store,
     qsort(hits, hit_count, sizeof(intersect_hit_t), compare_hits);
 
   size_t produced = 0;
+  uint16_t min_selected_order = UINT16_MAX;
   char scratch_pat[BISHFPM_MAX_PATTERN_LEN];
   for (size_t hi = 0; hi < hit_count; hi++) {
     bool full = produced >= max_out;
-    if (full && !collect_genitor)
+    /* hits are sorted by descending overlap. once even that upper bound
+     * is too small, no remaining hit can match a selected candidate. */
+    if (full && (!collect_genitor || hits[hi].overlap < min_selected_order))
       break;
     const intersect_slot_t *slot = &idx->slots[hits[hi].slot];
     /* once max_out is reached, only strict supersets can improve genitor
      * support on already-selected candidates */
-    if (full && slot->item_count <= min_order)
+    if (full && slot->item_count <= min_selected_order)
       continue;
     const char *spat = idx->str_pool + slot->str_off;
     const intersect_item_t *sitems = idx->items_pool + slot->items_off;
@@ -911,7 +913,9 @@ size_t intersect_collect(const intersect_index_t *idx, const store_t *store,
       continue;
     pat_dst[plen] = '\0';
     double genitor =
-        (collect_genitor && k < slot->item_count) ? hits[hi].rate : 0.0;
+        (collect_genitor && k < slot->item_count)
+            ? slot_effective_lower(slot, hits[hi].rate, now, half_life)
+            : 0.0;
     if (full && genitor <= 0.0)
       continue;
     uint64_t hash = bishfpm_murmur3_64(pat_dst, plen, idx->hash_seed);
@@ -941,6 +945,8 @@ size_t intersect_collect(const intersect_index_t *idx, const store_t *store,
     out->genitor_lower = genitor;
     out->genitor_hash = genitor > 0.0 ? slot->pattern_hash : 0;
     out->genitor_slot = genitor > 0.0 ? hits[hi].slot : 0;
+    if (k < min_selected_order)
+      min_selected_order = k;
     produced++;
   }
   return produced;

@@ -232,9 +232,11 @@ static void admission_evidence(int dynamic) {
 }
 int main(void) {
   bishfpm_uss_options_t s = {16, 42};
-  check_heuristic_capabilities(
-      d, BISHFPM_STORE_HEURISTIC_ESTIMATES | BISHFPM_STORE_ALERT_EVIDENCE, &s,
-      sizeof(s));
+  check_heuristic_capabilities(d,
+                               BISHFPM_STORE_HEURISTIC_ESTIMATES |
+                                   BISHFPM_STORE_ALERT_EVIDENCE |
+                                   BISHFPM_STORE_GENITOR_INHERITANCE,
+                               &s, sizeof(s));
   primitives();
   reference_replay();
   unbiased_trials();

@@ -171,7 +171,8 @@ const bishfpm_store_descriptor_t bishfpm_uss_store = {
     sizeof(bishfpm_store_descriptor_t),
     BISHFPM_STORE_TEXT,
     0,
-    BISHFPM_STORE_HEURISTIC_ESTIMATES | BISHFPM_STORE_ALERT_EVIDENCE,
+    BISHFPM_STORE_HEURISTIC_ESTIMATES | BISHFPM_STORE_ALERT_EVIDENCE |
+        BISHFPM_STORE_GENITOR_INHERITANCE,
     {0, 0},
     plan,
     clone_config,

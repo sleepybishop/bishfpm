@@ -210,7 +210,8 @@ const bishfpm_store_descriptor_t exact_text_store = {
     sizeof(bishfpm_store_descriptor_t),
     BISHFPM_STORE_TEXT,
     0,
-    BISHFPM_STORE_RESIDENT_BOUNDS | BISHFPM_STORE_ABSENT_BOUNDS,
+    BISHFPM_STORE_RESIDENT_BOUNDS | BISHFPM_STORE_ABSENT_BOUNDS |
+        BISHFPM_STORE_GENITOR_INHERITANCE,
     {0, 0},
     text_plan,
     clone,

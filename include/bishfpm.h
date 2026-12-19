@@ -7,6 +7,7 @@
 
 #include "bishfpm_limits.h"
 #include "bishfpm_version.h"
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -87,6 +88,10 @@ typedef struct {
   uint32_t max_event_items; /* input pointer count, default 256, at most 4096 */
   size_t max_memory_bytes;  /* conservative requested-payload budget, default
                                256 MiB */
+  /* off by default; independent of ordinary intersection generation. requires
+   * SS/FSS or a plugin advertising GENITOR_INHERITANCE. unsupported plugins
+   * ignore this option. all consumers must rebuild when public structs grow. */
+  bool enable_genitor_inheritance;
 } bishfpm_config_t;
 
 /* operational statistics */
@@ -134,10 +139,15 @@ typedef struct {
   double pattern_upper_bound; /* decayed pattern upper bound */
   double pattern_error;       /* upper minus conservative pattern_rate */
   double group_rate;          /* current decayed group count */
-  double rate_fraction;       /* pattern_rate / group_rate */
+  double rate_fraction;       /* effective_pattern_rate / group_rate */
   double lift;                /* statistical lift of pattern */
   uint32_t item_count;        /* number of items in pattern */
   uint64_t timestamp;         /* effective group time in milliseconds */
+  /* additional decayed strict-superset support, separate from store bounds */
+  double inherited_lower_bound;
+  /* actual support used for promotion, rate_fraction, lift and suppression:
+   * pattern_rate + inherited_lower_bound */
+  double effective_pattern_rate;
 } bishfpm_trigger_t;
 
 /* callback for triggered patterns */

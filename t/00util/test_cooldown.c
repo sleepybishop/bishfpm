@@ -209,6 +209,12 @@ static void subsumption_probe_equivalence(void) {
       {"a", "b", "c"}, {"a", "bb", "c"}, {"a", "d", "e"}, {"x", "y", "z"}};
   for (unsigned seeded = 0; seeded < 2; seeded++) {
     uint64_t seed = seeded ? UINT64_C(0xfedcba9876543210) : 0;
+    bishfpm_config_t cfg;
+    bishfpm_config_default(&cfg);
+    cfg.hash_seed = seed;
+    cfg.trigger_cooldown_ms = 100;
+    cfg.subsumption_ratio = .85;
+    cfg.ewma_half_life_ms = 1000;
     bishfpm_group_t g = group(16);
     g.store.state.text = bishfpm_topk_new(16, 1000);
     assert(g.store.state.text);
@@ -227,12 +233,12 @@ static void subsumption_probe_equivalence(void) {
       for (uint64_t now = 990; now <= 1140; now += 10) {
         for (size_t candidate = 0; candidate < 4; candidate++) {
           for (unsigned rate = 0; rate < 20; rate++) {
-            bool scan =
-                is_candidate_subsumed(&g, NULL, 0, candidates[candidate], 3,
-                                      rate, now, 100, .85, 1, seed, 1000.0);
-            bool probes =
-                is_candidate_subsumed(&g, NULL, 0, candidates[candidate], 3,
-                                      rate, now, 100, .85, 2, seed, 1000.0);
+            cfg.min_itemset_order = 1;
+            bool scan = is_candidate_subsumed(
+                &g, &cfg, NULL, 0, candidates[candidate], 3, rate, now);
+            cfg.min_itemset_order = 2;
+            bool probes = is_candidate_subsumed(
+                &g, &cfg, NULL, 0, candidates[candidate], 3, rate, now);
             assert(scan == probes);
           }
         }

@@ -17,9 +17,10 @@ flowchart TD
     D --> E["Collect E ∩ R, plugin prepare_event, order/length check, exact pool reserve"]
     E -->|Rejected| R["Undo facet mutations, reclaim new facets, cancel store"]
     E -->|Accepted| F["Commit group counters and Stage 2 store updates (E and E ∩ R)"]
-    F --> G["Refresh shadow intersection index"]
-    G --> H["Closure suppression, promotion, lift, subset suppression, cooldown"]
-    H --> I["Deliver synchronous callbacks & return alert decision count"]
+    F --> G["Resolve live store counts and optional inherited support"]
+    G --> H["Check promotion, closure, lift, subset suppression and cooldown"]
+    H --> I["Deliver synchronous callbacks"]
+    I --> J["Refresh the shadow index and return the alert count"]
 ```
 
 Every fallible reservation and preflight check completes before group counters
@@ -51,12 +52,14 @@ or pattern stores are committed:
      reclaims newly created facet slots, cancels any plugin reservation, and
      frees a newly created group.
 4. **Stage 2 (commit, update, suppress, notify):**
-   - Pass 1 updates the pattern store for $E$ and each collected intersection
-     $E \cap R$, and upserts resident results into the shadow intersection index.
-   - Pass 2 evaluates promotion, closure suppression (`closure_ratio`), lift
+   - Update the pattern store once for $E$ and each collected intersection
+     $E \cap R$. Resolve residency after all updates, since a later candidate
+     can evict an earlier one. Resolve any inherited evidence while the
+     previous shadow index is still available.
+   - Evaluate promotion, closure suppression (`closure_ratio`), lift
      (`min_lift`), active subset suppression (`subsumption_ratio`), and
      cooldowns from largest candidate to smallest, delivering synchronous
-     callbacks.
+     callbacks. Refresh the shadow index with surviving candidates afterward.
 
 ## Counts and time
 
@@ -168,17 +171,41 @@ currently resident patterns $R$ without mutating the index, recording any stale
 ghost slots for post-commit eviction, and produces up to
 `max_intersections_per_event` unique proper intersections $E \cap R$ of order
 $\ge \text{min\_itemset\_order}$, prioritized by largest overlap and highest
-decayed rate.
+decayed store support.
+
+### Genitor inheritance
+
+`enable_genitor_inheritance` defaults to `false`. With a supporting store and
+both intersection limits positive, enabling it lets a newly admitted pattern
+use earlier evidence from a strict superset (its *genitor*). This applies to
+the root $E$ as well as proper intersections. For example, if a changing
+field no longer passes Stage 1, the remaining fields may form a new root.
+
+Among eligible resident supersets in the index, the engine takes the largest
+pre-event effective support $P$. Summing parents could count the same event
+more than once. Given current event weight $w$ and post-update store support
+$S$, the additional support on admission is $\max(0, P + w - S)$. This credits
+only the part the store does not already cover. During residency, the extra
+support decays with the fast half-life. Increases in the store lower bound
+beyond its decayed previous value plus the new weight reduce that extra support.
+
+The shadow index retains this evidence. A slot eviction can remove it even
+while the store still tracks the pattern. The store receives only evaluated
+updates. Intersection ranking and index eviction use store support, so an
+inherited count cannot raise a candidate's priority. With inheritance enabled,
+the engine may inspect more parents after the output cap is reached to find
+stronger evidence for an already selected candidate. It never adds candidates
+beyond the cap.
 
 ### Support, share, lift, and suppression
 
 Let $G$ be the decayed group count, $I_i$ the item fast upper counts, and $L$
-the conservative pattern count (lower bound for certified stores, matching
-evidence for evidence-backed heuristic stores, or estimate for legacy heuristic
-stores):
+the effective support used for an alert. The store contribution is the
+certified lower bound, matching evidence for evidence-backed heuristic stores,
+or the estimate for legacy heuristic stores.
 
 ```text
-absolute support         = L
+absolute support         = L = pattern_rate + inherited_lower_bound
 group share              = L / G
 independence expectation = G * product_i(I_i / G)
 lift                     = L / independence expectation
@@ -195,7 +222,10 @@ Promoted candidates then pass through:
 
 1. **Closure suppression (`closure_ratio > 0`):** Suppress a smaller candidate
    in the same event when a resident strict superset candidate has
-   `sup_lower >= closure_ratio * cand_lower`.
+   `sup_lower >= closure_ratio * cand_lower` using effective support. If a
+   candidate was admitted with a genitor, a live parent may also suppress it
+   when the parent meets both promotion thresholds and its current support
+   lies between `closure_ratio * L` and $L$, inclusive.
 2. **Lift (`min_lift > 0`):** Require `lift >= min_lift`.
 3. **Subset suppression (`subsumption_ratio > 0`):** Suppress a candidate if a
    resident proper subset with an active cooldown has `L < subsumption_ratio * P`.
@@ -226,11 +256,19 @@ in `include/bishfpm_limits.h` (`BISHFPM_MAX_ITEMSET_ORDER = 128`,
 Stage 2 submits each evaluated candidate's canonical text identity, discounted
 weight, and group watermark to its store. Certified stores (`BISHFPM_STORE_SS`,
 `BISHFPM_STORE_FSS`, or certified plugins) return intervals `[lower, upper]`
-enclosing the true decayed count of the evaluated candidate stream. Promotion
-and lift use `lower`, preventing overestimation error from creating false
-promotions. `bishfpm_pattern_bounds` exposes residency, interval bounds, and
+enclosing the true decayed count of the evaluated candidate stream.
+`bishfpm_pattern_bounds` exposes residency, interval bounds, and
 whether bounds are known (`known = 1`); `bishfpm_pattern_rate` returns the
 upper estimate (or `0` when absent and unknown).
+
+For a certified store, callback fields `pattern_rate` and `pattern_upper_bound`
+give the store interval and `pattern_error` gives its width. These remain
+comparable to a query during the callback. For example, two direct updates and
+ten inherited occurrences can produce an interval of `[2, 2]`, an error of
+`0`, `inherited_lower_bound = 10` and `effective_pattern_rate = 12`.
+The interval covers only direct evaluations. The effective count has no
+separate certified upper bound. With inheritance disabled, the inherited
+field is zero and both rates agree.
 
 Heuristic plugins (`bishfpm_heavykeeper_store`, `bishfpm_uss_store`,
 `bishfpm_wavingsketch_store`) report `known = 0` with `[0, +infinity]` in
@@ -291,6 +329,30 @@ Run `./t/00util/bench_general 3000 42` for an SS vs. FSS comparison under equal
 store byte budgets with an independent long-double count oracle, or
 `./t/00util/bench_wide` to compare all five stores on 36-field wide events with
 9-item bursts.
+
+### Measuring inheritance
+
+Run `make t/00util/bench_genitor && ./t/00util/bench_genitor`. Each CSV row
+summarizes 60 independent bursts. Paired runs alternate which mode goes first
+and use the same input, default burst gate and default support thresholds.
+Each burst follows 100 background events spaced one second apart.
+
+- `short_shift` changes one field after 8–10 events and ends after 11–15.
+- `long_shift` changes it after 11–40 events and continues to 60.
+- `rotation` cycles through eight values that stay below the item threshold.
+- `overlap` varies six binary fields over 96 events. `overlap_subsumption`
+  replays those inputs with `subsumption_ratio = 0.85` to measure how active
+  subset alerts affect repeats.
+
+`recall` is the fraction of bursts with an alert containing all three planted
+items. `core_recall` requires exactly those items. `mean_first_ms` and
+`mean_core_ms` measure time from burst onset among detections of each kind,
+with `-1` for no detections. Compare latency alongside recall because missed
+bursts do not contribute to the means. `redundant_alerts` counts every matching
+alert after the first in each burst, including alerts for distinct variants.
+`other_alerts` counts all remaining nonmatching alerts during bursts.
+`events_per_second` times burst ingestion and callbacks, excluding baseline
+warmup, trace construction and engine setup.
 
 ## Ownership and concurrency
 

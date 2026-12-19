@@ -652,13 +652,16 @@ static void genitor_cb(const char *group, const bishfpm_trigger_t *t,
   const char *want = ctx;
   if (strcmp(t->pattern, want) == 0) {
     genitor_cb_hits++;
-    genitor_cb_rate = t->pattern_rate;
+    genitor_cb_rate = t->effective_pattern_rate;
+    assert(fabs(t->effective_pattern_rate - t->pattern_rate -
+                t->inherited_lower_bound) < 1e-6);
     genitor_cb_upper = t->pattern_upper_bound;
     genitor_cb_frac = t->rate_fraction;
   }
 }
 static void genitor_plugin_contract(void) {
   bishfpm_config_t c = config();
+  c.enable_genitor_inheritance = true;
   c.ewma_half_life_ms = 1000.0;
   c.min_itemset_order = 2;
   c.max_itemset_order = 4;
@@ -683,14 +686,21 @@ static void genitor_plugin_contract(void) {
   assert(ok_ev != NULL);
   bishfpm_free(ok_ev);
 
-  /* default exact_text_store (no GENITOR_INHERITANCE) stays pure v2: no
+  /* descriptor without GENITOR_INHERITANCE stays pure v2: no
    * inherited alerts and finite certified upper bounds */
+  bishfpm_store_descriptor_t no_genitor = exact_text_store;
+  no_genitor.capabilities &= ~BISHFPM_STORE_GENITOR_INHERITANCE;
   const char *v1[] = {"a", "b", "c", "x1"};
   const char *v2[] = {"a", "b", "c", "x2"};
   const char *core[] = {"a", "b", "c"};
-  {
-    bishfpm_t *e = bishfpm_create_with_store(&c, NULL, &exact_text_store, &raw,
-                                             sizeof(raw));
+  for (int disabled_by_config = 0; disabled_by_config < 2;
+       disabled_by_config++) {
+    bishfpm_config_t dc = c;
+    dc.enable_genitor_inheritance = !disabled_by_config;
+    const bishfpm_store_descriptor_t *desc =
+        disabled_by_config ? &exact_text_store : &no_genitor;
+    bishfpm_t *e =
+        bishfpm_create_with_store(&dc, NULL, desc, &raw, sizeof(raw));
     assert(e != NULL);
     for (int i = 0; i < 10; i++)
       assert(bishfpm_add_event(e, "g", 1000, v1, 4, NULL, NULL) >= 0);
@@ -727,7 +737,7 @@ static void genitor_plugin_contract(void) {
     assert(bishfpm_add_event(e, "g", 2000000, core, 3, genitor_cb,
                              (void *)"a\037b\037c") == 1);
     assert(genitor_cb_hits == 1 && fabs(genitor_cb_rate - 12.0) < 1e-6 &&
-           isinf(genitor_cb_upper));
+           genitor_cb_upper == 2.0);
     bishfpm_free(e);
   }
 
@@ -748,10 +758,7 @@ static void genitor_plugin_contract(void) {
                              (void *)"a\037b\037c") == 1);
     assert(genitor_cb_hits == 1 && fabs(genitor_cb_rate - 11.0) < 1e-6 &&
            genitor_cb_frac <= 1.0 + 1e-9);
-    if (tc == 0)
-      assert(fabs(genitor_cb_upper - 11.0) < 1e-6);
-    else
-      assert(isinf(genitor_cb_upper));
+    assert(genitor_cb_upper == retained_prior + 1.0);
     bishfpm_free(e);
   }
 
@@ -778,10 +785,7 @@ static void genitor_plugin_contract(void) {
                              (void *)"a\037b\037c") == 1);
     assert(genitor_cb_hits == 2 && fabs(genitor_cb_rate - 12.0) < 1e-6 &&
            genitor_cb_frac <= 1.0 + 1e-9);
-    if (tc == 0)
-      assert(fabs(genitor_cb_upper - 12.0) < 1e-6);
-    else
-      assert(isinf(genitor_cb_upper));
+    assert(genitor_cb_upper == tighten_step + 2.0);
     bishfpm_free(e);
   }
 

@@ -51,7 +51,8 @@ BENCH = \
 	t/00util/bench_cooldown \
 	t/00util/bench_general \
 	t/00util/bench_engines \
-	t/00util/bench_wide
+	t/00util/bench_wide \
+	t/00util/bench_genitor
 
 EXAMPLES = \
 	examples/stream_tsv \
@@ -113,7 +114,7 @@ examples/%: examples/%.c libbishfpm.a
 -include $(patsubst %,%.d,$(BENCH))
 -include $(patsubst %,%.d,$(EXAMPLES))
 
-test: t/00util/heavykeeper_trace $(TEST_UTILS) $(EXAMPLES) t/00util/bench_general t/00util/bench_engines
+test: t/00util/heavykeeper_trace $(TEST_UTILS) $(EXAMPLES) t/00util/bench_general t/00util/bench_engines t/00util/bench_genitor
 	prove -I. -v t/*.t
 
 check: test
@@ -143,7 +144,7 @@ DESTDIR ?=
 LIBDIR ?= $(PREFIX)/lib
 INCLUDEDIR ?= $(PREFIX)/include
 VERSION := $(shell sed -n 's/^\#define BISHFPM_VERSION_\(MAJOR\|MINOR\|PATCH\) \([0-9]*\)$$/\2/p' include/bishfpm_version.h | paste -sd .)
-SOVERSION = 0.3
+SOVERSION = 0.4
 PIC_OBJ = $(CORE_OBJ:.o=.pic.o)
 
 lib/%.pic.o: lib/%.c
