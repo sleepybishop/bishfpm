@@ -108,9 +108,10 @@ static void oracle(void) {
           assert(strcmp(out[j].pattern, out[i].pattern));
       }
       for (uint32_t i = 1; i < s->heap_size; i++) {
-        double child = bishfpm_topk_query(s, s->heap[i].pattern, watermark);
-        double parent =
-            bishfpm_topk_query(s, s->heap[(i - 1) / 2].pattern, watermark);
+        double child =
+            bishfpm_topk_query(s, s->str_pool + s->heap[i].str_off, watermark);
+        double parent = bishfpm_topk_query(
+            s, s->str_pool + s->heap[(i - 1) / 2].str_off, watermark);
         assert(parent <= child + 1e-7);
       }
     }

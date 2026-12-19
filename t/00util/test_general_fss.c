@@ -38,7 +38,7 @@ static void stream_oracle(unsigned width, bool arena_backed) {
   assert(t && bishfpm_topk_try_set_seed(t, 42));
   assert(bishfpm_topk_storage_bytes(t) == sizeof(*t) + layout.heap_bytes +
                                               layout.map_bytes +
-                                              layout.sketch_bytes);
+                                              layout.sketch_bytes + t->str_cap);
   long double exact[N] = {0};
   uint64_t watermark = 0;
   unsigned rng = 71;

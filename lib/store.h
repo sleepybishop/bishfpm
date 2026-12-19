@@ -38,7 +38,6 @@ struct store {
     bishfpm_topk_t *text;
     void *extension;
   } state;
-  bishfpm_arena_t *arena;
 };
 
 BISHFPM_PRIVATE extern const store_ops_t store_text_ops;
