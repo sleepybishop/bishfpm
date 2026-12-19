@@ -9,6 +9,5 @@ typedef struct {
   uint32_t capacity, width;
   double forget_below;
 } twin_options_t;
-BISHFPM_PRIVATE extern const bishfpm_store_descriptor_t twin_text_store,
-    twin_pair_store;
+BISHFPM_PRIVATE extern const bishfpm_store_descriptor_t twin_text_store;
 #endif

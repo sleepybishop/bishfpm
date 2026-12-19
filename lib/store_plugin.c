@@ -2,7 +2,7 @@
 
 void bishfpm_store_engine_options_default(bishfpm_store_engine_options_t *o) {
   if (o)
-    *o = (bishfpm_store_engine_options_t){BISHFPM_STORE_ABI_V1,
+    *o = (bishfpm_store_engine_options_t){BISHFPM_STORE_ABI_V2,
                                           sizeof(*o),
                                           BISHFPM_MEMORY_CONSERVATIVE,
                                           BISHFPM_DEFAULT_TOPK_K,
@@ -12,20 +12,19 @@ bool store_extension_validate(const bishfpm_store_descriptor_t *d,
                               const bishfpm_store_engine_options_t *o,
                               const bishfpm_config_t *c, const void *raw,
                               size_t size, store_extension_t *x) {
-  if (!d || (!raw && size) || d->abi_version != BISHFPM_STORE_ABI_V1 ||
-      d->struct_size < BISHFPM_STORE_DESCRIPTOR_V1_SIZE || d->reserved0 ||
+  if (!d || (!raw && size) || d->abi_version != BISHFPM_STORE_ABI_V2 ||
+      d->struct_size < BISHFPM_STORE_DESCRIPTOR_V2_SIZE || d->reserved0 ||
       d->reserved[0] || d->reserved[1] ||
-      (d->representation != BISHFPM_STORE_TEXT &&
-       d->representation != BISHFPM_STORE_PAIR64) ||
+      d->representation != BISHFPM_STORE_TEXT ||
       !(d->capabilities &
         (BISHFPM_STORE_RESIDENT_BOUNDS | BISHFPM_STORE_HEURISTIC_ESTIMATES)) ||
       (d->capabilities &
        ~(BISHFPM_STORE_RESIDENT_BOUNDS | BISHFPM_STORE_ABSENT_BOUNDS |
-         BISHFPM_STORE_STABLE_IDS | BISHFPM_STORE_HEURISTIC_ESTIMATES |
-         BISHFPM_STORE_ALERT_EVIDENCE)) ||
+         BISHFPM_STORE_HEURISTIC_ESTIMATES | BISHFPM_STORE_ALERT_EVIDENCE)) ||
       !d->plan || !d->clone_config || !d->destroy_config || !d->create ||
       !d->destroy || !d->prepare_event || !d->cancel_event ||
-      !d->commit_prepared || !d->finish_event || !d->prune || !d->snapshot)
+      !d->commit_prepared || !d->finish_event || !d->update_text ||
+      !d->query_text || !d->prune || !d->snapshot)
     return false;
   if ((d->capabilities & BISHFPM_STORE_HEURISTIC_ESTIMATES) &&
       (d->capabilities &
@@ -34,22 +33,13 @@ bool store_extension_validate(const bishfpm_store_descriptor_t *d,
   if ((d->capabilities & BISHFPM_STORE_ALERT_EVIDENCE) &&
       !(d->capabilities & BISHFPM_STORE_HEURISTIC_ESTIMATES))
     return false;
-  bool pair = d->representation == BISHFPM_STORE_PAIR64;
-  if (pair ? (!d->update_pair || !d->query_pair || d->update_text ||
-              d->query_text || !(d->capabilities & BISHFPM_STORE_STABLE_IDS) ||
-              c->min_itemset_order != 2 || c->max_itemset_order != 2)
-           : (!d->update_text || !d->query_text || d->update_pair ||
-              d->query_pair || (d->capabilities & BISHFPM_STORE_STABLE_IDS)))
-    return false;
-  if (o->abi_version != BISHFPM_STORE_ABI_V1 || o->struct_size < sizeof(*o) ||
+  if (o->abi_version != BISHFPM_STORE_ABI_V2 || o->struct_size < sizeof(*o) ||
       o->reserved[0] || o->reserved[1] ||
       o->memory_mode > BISHFPM_MEMORY_DYNAMIC || !o->notification_capacity ||
       o->notification_capacity > 1000000)
     return false;
   *x = (store_extension_t){0};
-  memcpy(&x->descriptor, d, BISHFPM_STORE_DESCRIPTOR_V1_SIZE);
-  if (d->struct_size >= sizeof(*d))
-    x->descriptor.prune_bounded = d->prune_bounded;
+  memcpy(&x->descriptor, d, BISHFPM_STORE_DESCRIPTOR_V2_SIZE);
   if (!d->plan(c, raw, size, &x->plan) || x->plan.reserved[0] ||
       x->plan.reserved[1] || !x->plan.min_order ||
       x->plan.max_order > BISHFPM_MAX_ITEMSET_ORDER ||
@@ -221,21 +211,9 @@ static store_result_t extension_query_text(const store_t *s, const char *key,
   return extension_result(
       x, x->descriptor.query_text(s->state.extension, key, length, hash, now));
 }
-static store_result_t extension_query_pair(const store_t *s, uint64_t key,
-                                           uint64_t hash, uint64_t now) {
-  store_extension_t *x = s->config->extension;
-  return extension_result(
-      x, x->descriptor.query_pair(s->state.extension, key, hash, now));
-}
 static size_t extension_prune(store_t *s, uint64_t now, double cutoff) {
   store_extension_t *x = s->config->extension;
   return x->descriptor.prune(s->state.extension, now, cutoff);
-}
-static size_t extension_prune_bounded(store_t *s, uint64_t now, size_t n) {
-  store_extension_t *x = s->config->extension;
-  return x->descriptor.prune_bounded
-             ? x->descriptor.prune_bounded(s->state.extension, now, n)
-             : 0;
 }
 static store_snapshot_t extension_snapshot(const store_t *s) {
   store_extension_t *x = s->config->extension;
@@ -244,40 +222,10 @@ static store_snapshot_t extension_snapshot(const store_t *s) {
   /* host charges, aggregated once per engine, are authoritative for bytes */
   return (store_snapshot_t){snap.resident_patterns, snap.resident_capacity, 0};
 }
-static const store_ops_t store_extension_text_ops = {false,
-                                                     extension_validate,
-                                                     extension_bytes,
-                                                     extension_create,
-                                                     extension_destroy,
-                                                     extension_query_text,
-                                                     NULL,
-                                                     extension_prune,
-                                                     NULL,
-                                                     extension_snapshot};
-static const store_ops_t store_extension_pair_ops = {true,
-                                                     extension_validate,
-                                                     extension_bytes,
-                                                     extension_create,
-                                                     extension_destroy,
-                                                     NULL,
-                                                     extension_query_pair,
-                                                     extension_prune,
-                                                     NULL,
-                                                     extension_snapshot};
-static const store_ops_t store_extension_pair_bounded_ops = {
-    true,
-    extension_validate,
-    extension_bytes,
-    extension_create,
-    extension_destroy,
-    NULL,
-    extension_query_pair,
-    extension_prune,
-    extension_prune_bounded,
-    extension_snapshot};
+static const store_ops_t store_extension_text_ops = {
+    extension_validate,   extension_bytes, extension_create,  extension_destroy,
+    extension_query_text, extension_prune, extension_snapshot};
 const store_ops_t *store_extension_ops(const store_extension_t *x) {
-  if (x->descriptor.representation != BISHFPM_STORE_PAIR64)
-    return &store_extension_text_ops;
-  return x->descriptor.prune_bounded ? &store_extension_pair_bounded_ops
-                                     : &store_extension_pair_ops;
+  (void)x;
+  return &store_extension_text_ops;
 }

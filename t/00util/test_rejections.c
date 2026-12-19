@@ -47,114 +47,6 @@ static void nested(const char *group, const bishfpm_trigger_t *t, void *ud) {
   (void)t;
   assert(bishfpm_add_event(ud, group, 1, items, 2, NULL, NULL) == -1);
 }
-/* Compare every observable count with a control that omitted the failed call.
- * Future-dated failures must not advance decay, insert identities or evict
- * pairs. */
-static void same_counts(bishfpm_t *a, bishfpm_t *b, const char *const *keys,
-                        size_t n) {
-  assert(bishfpm_group_rate(a, "g", 0) == bishfpm_group_rate(b, "g", 0));
-  for (size_t i = 0; i < n; i++) {
-    assert(bishfpm_item_rate(a, "g", keys[i], 0) ==
-           bishfpm_item_rate(b, "g", keys[i], 0));
-    for (size_t j = i + 1; j < n; j++) {
-      char pattern[BISHFPM_MAX_PATTERN_LEN];
-      snprintf(pattern, sizeof(pattern), "%s\037%s", keys[i], keys[j]);
-      bishfpm_count_bounds_t x, y;
-      assert(bishfpm_pattern_bounds(a, "g", pattern, 0, &x));
-      assert(bishfpm_pattern_bounds(b, "g", pattern, 0, &y));
-      assert(x.lower == y.lower && x.upper == y.upper && x.known == y.known &&
-             x.resident == y.resident);
-    }
-  }
-  bishfpm_stats_t x, y;
-  bishfpm_get_stats(a, &x);
-  bishfpm_get_stats(b, &y);
-  assert(x.events_accepted == y.events_accepted &&
-         x.candidates_evaluated == y.candidates_evaluated &&
-         x.pattern_replacements == y.pattern_replacements &&
-         x.active_groups == y.active_groups);
-  assert(x.memory_current_bytes <= x.memory_bound_bytes);
-  bishfpm_pair_stats_t px, py;
-  bishfpm_get_pair_stats(a, &px);
-  bishfpm_get_pair_stats(b, &py);
-  assert(px.resident_pairs == py.resident_pairs &&
-         px.patterns_forgotten == py.patterns_forgotten);
-}
-static void numeric_failures(void) {
-  for (int kind = BISHFPM_PAIR_SS; kind <= BISHFPM_PAIR_FSS; kind++) {
-    unsigned failures = 0, constructed = 0;
-    for (size_t site = 0; site < 32; site++) {
-      bishfpm_config_t c;
-      bishfpm_config_default(&c);
-      c.min_itemset_order = c.max_itemset_order = 2;
-      c.item_rate_threshold = 0;
-      bishfpm_pair_options_t o = {(bishfpm_pair_store_t)kind, 16,
-                                  kind == BISHFPM_PAIR_FSS ? 17U : 0U, .25};
-      fail_after = site;
-      bishfpm_t *e = bishfpm_create_pairs(&c, &o);
-      fail_after = SIZE_MAX;
-      if (e) {
-        bishfpm_free(e);
-        constructed = 1;
-        break;
-      }
-    }
-    assert(constructed);
-    for (unsigned initial = 0; initial < 3; initial++) {
-      unsigned reached_success = 0;
-      for (size_t site = 0; site < 32; site++) {
-        bishfpm_config_t c;
-        bishfpm_config_default(&c);
-        c.min_itemset_order = c.max_itemset_order = 2;
-        c.max_groups = 1;
-        c.max_items_per_group = 64;
-        c.topk_k = 16;
-        c.item_rate_threshold = c.item_share_threshold = 0;
-        c.min_pattern_rate = 1e100;
-        c.ewma_half_life_ms = 100;
-        bishfpm_pair_options_t o = {(bishfpm_pair_store_t)kind, 1024,
-                                    kind == BISHFPM_PAIR_FSS ? 17U : 0U, .25};
-        bishfpm_t *a = bishfpm_create_pairs(&c, &o);
-        bishfpm_t *b = bishfpm_create_pairs(&c, &o);
-        assert(a && b);
-        char names[34][16];
-        const char *keys[34];
-        for (unsigned i = 0; i < 34; i++) {
-          snprintf(names[i], sizeof(names[i]), "key%02u", i);
-          keys[i] = names[i];
-        }
-        size_t seeded = initial == 2 ? 32 : initial;
-        if (seeded) {
-          assert(bishfpm_add_event(a, "g", 100, keys, seeded, NULL, NULL) >= 0);
-          assert(bishfpm_add_event(b, "g", 100, keys, seeded, NULL, NULL) >= 0);
-        }
-        fail_after = site;
-        int rc = bishfpm_add_event(a, "g", 10000, keys + 32, 2, NULL, NULL);
-        fail_after = SIZE_MAX;
-        if (rc < 0) {
-          failures++;
-          assert(snapshot(a).allocation_failure == 1);
-          bishfpm_stats_t budget;
-          bishfpm_get_stats(a, &budget);
-          assert(budget.budget_rejections == 0);
-          same_counts(a, b, keys, 34);
-          /* A late retry makes an incorrectly advanced watermark observable. */
-          assert(bishfpm_add_event(a, "g", 101, keys + 32, 2, NULL, NULL) >= 0);
-          assert(bishfpm_add_event(b, "g", 101, keys + 32, 2, NULL, NULL) >= 0);
-          same_counts(a, b, keys, 34);
-        } else {
-          reached_success++;
-        }
-        bishfpm_free(a);
-        bishfpm_free(b);
-        if (reached_success)
-          break; /* Every earlier fallible site was independently injected. */
-      }
-      assert(reached_success);
-    }
-    assert(failures >= 8);
-  }
-}
 static void allocation_free_prune(void) {
   bishfpm_rate_table_t *table = bishfpm_rate_table_new(16);
   assert(table);
@@ -286,21 +178,6 @@ int main(void) {
     }
   }
   assert(failed >= 8);
-  bishfpm_config_default(&c);
-  c.min_itemset_order = c.max_itemset_order = 2;
-  c.item_rate_threshold = c.item_share_threshold = 0;
-  bishfpm_pair_options_t pairs = {BISHFPM_PAIR_THRESHOLD, 1, 0, 0};
-  e = bishfpm_create_pairs(&c, &pairs);
-  assert(e);
-  assert(bishfpm_add_event(e, "g", 1, ab, 2, NULL, NULL) >= 0);
-  assert(bishfpm_add_event(e, "g", 10000, ac, 2, NULL, NULL) == -1);
-  assert(snapshot(e).candidate_limit == 1);
-  bishfpm_pair_stats_t ps;
-  bishfpm_get_pair_stats(e, &ps);
-  assert(ps.capacity_rejections == 1);
-  assert(bishfpm_group_rate(e, "g", 0) == 1);
-  bishfpm_free(e);
-  numeric_failures();
   puts("test_rejections passed");
   return 0;
 }

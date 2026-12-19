@@ -188,7 +188,7 @@ static inline void check_heuristic_failures(const bishfpm_store_descriptor_t *d,
       close_to(bishfpm_pattern_rate(e, "g", "a\037b", 1000), 1);
     bishfpm_free(e);
   }
-  assert(constructor_failures >= 8 && rejected >= min_rejected);
+  assert(constructor_failures >= 7 && rejected >= min_rejected);
 }
 static inline void
 check_heuristic_capabilities(const bishfpm_store_descriptor_t *d,

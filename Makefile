@@ -13,12 +13,10 @@ CORE_OBJ = \
 	lib/itemset.o \
 	lib/topk.o \
 	lib/pairs.o \
-	lib/compact.o \
 	lib/store.o \
 	lib/store_plugin.o \
 	lib/heavykeeper.o \
 	lib/uss.o \
-	lib/uss_pair.o \
 	lib/wavingsketch.o \
 	lib/bishfpm.o
 
@@ -35,9 +33,6 @@ TEST_UTILS = \
 	t/00util/test_regressions \
 	t/00util/test_lowlevel \
 	t/00util/test_pairs \
-	t/00util/test_compact_exact \
-	t/00util/test_online \
-	t/00util/test_fss \
 	t/00util/test_rejections \
 	t/00util/test_general_fss \
 	t/00util/test_dynamic \
@@ -45,7 +40,6 @@ TEST_UTILS = \
 	t/00util/test_store_plugin \
 	t/00util/test_heavykeeper \
 	t/00util/test_uss \
-	t/00util/test_uss_pair \
 	t/00util/test_wavingsketch
 
 BENCH = \
@@ -60,7 +54,6 @@ EXAMPLES = \
 	examples/store_plugin \
 	examples/heavykeeper \
 	examples/uss \
-	examples/uss_pair \
 	examples/wavingsketch
 
 all: libraries $(TEST_UTILS) $(BENCH) $(EXAMPLES)
@@ -146,7 +139,7 @@ DESTDIR ?=
 LIBDIR ?= $(PREFIX)/lib
 INCLUDEDIR ?= $(PREFIX)/include
 VERSION := $(shell sed -n 's/^\#define BISHFPM_VERSION_\(MAJOR\|MINOR\|PATCH\) \([0-9]*\)$$/\2/p' include/bishfpm_version.h | paste -sd .)
-SOVERSION = 0.2
+SOVERSION = 0.3
 PIC_OBJ = $(CORE_OBJ:.o=.pic.o)
 
 lib/%.pic.o: lib/%.c

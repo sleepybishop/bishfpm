@@ -9,11 +9,11 @@ int main(void) {
   c.min_itemset_order = c.max_itemset_order = 2;
   c.item_rate_threshold = c.item_share_threshold = 0;
   c.min_pattern_rate = 1;
-  exact_store_options_t backend = {64, BISHFPM_STORE_PAIR64, "exact pairs"};
+  exact_store_options_t backend = {64, BISHFPM_STORE_TEXT, "exact text"};
   bishfpm_store_engine_options_t options;
   bishfpm_store_engine_options_default(&options);
   options.notification_capacity = 16;
-  bishfpm_t *e = bishfpm_create_with_store(&c, &options, &exact_pair_store,
+  bishfpm_t *e = bishfpm_create_with_store(&c, &options, &exact_text_store,
                                            &backend, sizeof(backend));
   if (!e)
     return 1;

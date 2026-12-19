@@ -23,38 +23,14 @@ int main(void) {
   int rejected = bishfpm_add_event(engine, NULL, 0, items, 2, NULL, NULL);
   bishfpm_get_rejection_stats(engine, &reasons);
   bishfpm_free(engine);
-  cfg.min_itemset_order = cfg.max_itemset_order = 2;
-  cfg.item_rate_threshold = 0;
-  cfg.max_groups = 1;
-  bishfpm_pair_options_t options = {BISHFPM_PAIR_THRESHOLD, 16, 0, .25};
-  engine = bishfpm_create_pairs(&cfg, &options);
-  if (!engine) return 3;
-  if (bishfpm_add_event(engine, "g", 0, items, 2, NULL, NULL) < 0) return 4;
   bishfpm_count_bounds_t bounds;
-  if (!bishfpm_pattern_bounds(engine, "g", "a\x1f" "b", 0, &bounds) ||
-      !bounds.known || bounds.lower != 1 || bounds.upper != 1) return 5;
-  bishfpm_pair_stats_t pair_stats;
-  bishfpm_get_pair_stats(engine, &pair_stats);
-  if (pair_stats.resident_pairs != 1 || pair_stats.capacity_rejections) return 6;
-  if (bishfpm_prune_pairs(engine, "g", 15000, 1) != 1) return 7;
-  bishfpm_free(engine);
-  options.store = BISHFPM_PAIR_FSS;
-  options.capacity = 1;
-  options.sketch_width = 3;
-  engine = bishfpm_create_pairs(&cfg, &options);
-  if (!engine) return 8;
-  const char *other[] = {"a", "c"};
-  if (bishfpm_add_event_weighted(engine, "g", 0, items, 2, 10, NULL, NULL) < 0 ||
-      bishfpm_add_event(engine, "g", 0, other, 2, NULL, NULL) < 0) return 9;
-  if (!bishfpm_pattern_bounds(engine, "g", "a\x1f" "c", 0, &bounds) ||
-      !bounds.known || bounds.resident || bounds.upper < 1 ||
-      bishfpm_pattern_rate(engine, "g", "a\x1f" "c", 0) != bounds.upper) return 10;
-  bishfpm_free(engine);
   bishfpm_options_t general;
   bishfpm_options_default(&general);
   general.store = BISHFPM_STORE_FSS;
   general.sketch_width = 17;
   general.memory_mode = BISHFPM_MEMORY_DYNAMIC;
+  cfg.min_itemset_order = cfg.max_itemset_order = 2;
+  cfg.item_rate_threshold = 0;
   cfg.topk_k = 8;
   cfg.max_groups = 1000;
   cfg.max_items_per_group = 16;
@@ -76,7 +52,6 @@ int main(void) {
   if (!bishfpm_pattern_bounds(engine, "g", "a\037b", 0, &bounds) || !bounds.known) return 15;
   bishfpm_free(engine);
   return rejected != -1 || reasons.invalid_input != 1 || result < 0 ||
-         bishfpm_prune_pairs(NULL, "g", 0, 1) != 0 ||
          strcmp(bishfpm_version(), BISHFPM_VERSION_STRING) ||
          strcmp(BISHFPM_VERSION_STRING, EXPECT_VERSION);
 }
@@ -91,8 +66,6 @@ ${CC:-cc} -std=c11 -Wall -Wextra -Werror -pedantic-errors \
   -I"$stage/usr/include" -c lib/uss.c -o "$stage/uss-backend.o"
 ${CC:-cc} -std=c11 -Wall -Wextra -Werror -pedantic-errors \
   -I"$stage/usr/include" -c lib/wavingsketch.c -o "$stage/wavingsketch-backend.o"
-${CC:-cc} -std=c11 -Wall -Wextra -Werror -pedantic-errors \
-  -I"$stage/usr/include" -c lib/uss_pair.c -o "$stage/uss-pair-backend.o"
 version=$(PKG_CONFIG_LIBDIR="$stage/usr/lib/pkgconfig" pkg-config --modversion bishfpm)
 run_compiler() {
   # CC/CXX are shell commands, as in make; keep consumer arguments positional.
@@ -141,10 +114,6 @@ for language in c c++; do
       -x none "$library" -lm -o "$stage/uss"
     LD_LIBRARY_PATH="$stage/usr/lib" "$stage/uss"
     run_compiler -x "$language" -std="$standard" -Wall -Wextra -pedantic-errors \
-      -I"$stage/usr/include" examples/uss_pair.c \
-      -x none "$library" -lm -o "$stage/uss_pair"
-    LD_LIBRARY_PATH="$stage/usr/lib" "$stage/uss_pair"
-    run_compiler -x "$language" -std="$standard" -Wall -Wextra -pedantic-errors \
       -I"$stage/usr/include" examples/wavingsketch.c \
       -x none "$library" -lm -o "$stage/wavingsketch"
     LD_LIBRARY_PATH="$stage/usr/lib" "$stage/wavingsketch"
@@ -157,12 +126,12 @@ test ! -e "$stage/usr/include/store_plugin.h"
 test ! -e "$stage/usr/include/plugin_common.h"
 if nm -D --defined-only "$stage/usr/lib/libbishfpm.so" | \
     awk '{print $3}' | \
-    grep -Eq '^(topk_add_result|topk_add_sized|topk_query_result|rate_table_find|rate_table_new_budget|rate_table_prepare_result|arena_new_budget|bishfpm_arena_init|compact_.*|store_.*)$'; then
+    grep -Eq '^(topk_add_result|topk_add_sized|topk_query_result|rate_table_find|rate_table_new_budget|rate_table_prepare_result|arena_new_budget|bishfpm_arena_init|store_.*)$'; then
   printf 'Private helper exported from shared library\n' >&2
   exit 1
 fi
 soname=$(readelf -d "$stage/usr/lib/libbishfpm.so" | sed -n 's/.*(SONAME).*\[\(.*\)\].*/\1/p')
-expected_soversion="${1:-$(sed -n 's/^SOVERSION[[:space:]]*=[[:space:]]*//p' Makefile 2>/dev/null || echo 0.2)}"
+expected_soversion="${1:-$(sed -n 's/^SOVERSION[[:space:]]*=[[:space:]]*//p' Makefile 2>/dev/null || echo 0.3)}"
 test "$soname" = "libbishfpm.so.$expected_soversion"
 test "$(readlink "$stage/usr/lib/libbishfpm.so")" = "$soname"
 test -f "$stage/usr/lib/$soname"

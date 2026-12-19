@@ -24,56 +24,20 @@ typedef struct {
   const char **keys; /* unique keys during reservation, sorted elevated keys
                         after commit */
   size_t *lengths;
-  uint32_t *ids;
   size_t count;
 } prepared_event_t;
 
 static size_t workspace_bytes(size_t count) {
-  return count * (sizeof(prepared_item_t) + sizeof(const char *) +
-                  sizeof(size_t) + sizeof(uint32_t));
+  return count *
+         (sizeof(prepared_item_t) + sizeof(const char *) + sizeof(size_t));
 }
 
-/* Both cooldown layouts share the metadata used by probing and expiry. */
 typedef struct {
   uint64_t hash;
   uint64_t last_trigger_ms;
   uint32_t item_count;
-} bishfpm_cooldown_entry_t;
-
-typedef struct {
-  bishfpm_cooldown_entry_t entry;
   char pattern[BISHFPM_MAX_PATTERN_LEN];
-} text_cooldown_t;
-
-typedef struct {
-  bishfpm_cooldown_entry_t entry;
-  uint64_t key;
-} pair_cooldown_t;
-
-static size_t cooldown_entry_size(bool numeric) {
-  return numeric ? sizeof(pair_cooldown_t) : sizeof(text_cooldown_t);
-}
-
-static bishfpm_cooldown_entry_t *cooldown_entry(void *table, size_t i,
-                                                size_t stride) {
-  return (bishfpm_cooldown_entry_t *)((char *)table + i * stride);
-}
-
-static bool cooldown_matches(bishfpm_cooldown_entry_t *entry,
-                             const void *identity, bool numeric) {
-  return numeric
-             ? ((pair_cooldown_t *)entry)->key == *(const uint64_t *)identity
-             : strcmp(((text_cooldown_t *)entry)->pattern, identity) == 0;
-}
-
-static void cooldown_set_identity(bishfpm_cooldown_entry_t *entry,
-                                  const void *identity, bool numeric) {
-  if (numeric)
-    ((pair_cooldown_t *)entry)->key = *(const uint64_t *)identity;
-  else
-    snprintf(((text_cooldown_t *)entry)->pattern, BISHFPM_MAX_PATTERN_LEN, "%s",
-             (const char *)identity);
-}
+} bishfpm_cooldown_entry_t;
 
 /* internal group representation */
 typedef struct {
@@ -83,9 +47,9 @@ typedef struct {
   bishfpm_rate_t group_rate;
   bishfpm_rate_table_t *item_rates;
   store_t store;
-  void *cooldowns;
+  bishfpm_cooldown_entry_t *cooldowns;
   size_t cooldown_cap, cooldown_count;
-  /* Lower bound on the oldest trigger; refreshed during maintenance. */
+  /* lower bound on the oldest trigger; refreshed during maintenance */
   uint64_t cooldown_oldest_ms;
   uint64_t max_time_ms;
   bishfpm_pattern_pressure_t pressure;
@@ -108,9 +72,7 @@ struct bishfpm {
   bishfpm_config_t cfg;
   bishfpm_options_t options;
   bishfpm_memory_budget_t memory;
-  bool numeric_pairs;
   store_config_t store_config;
-  uint64_t pair_capacity_rejections, pairs_forgotten;
   bishfpm_group_t *groups;
   size_t group_cap;
   size_t group_count;
@@ -249,7 +211,7 @@ static size_t memory_bound(const bishfpm_config_t *c,
       (uint64_t)c->max_items_per_group * BISHFPM_MAX_ITEM_LEN +
       (uint64_t)staged * sizeof(bishfpm_rate_entry_t) +
       2 * (uint64_t)cooldown_cap *
-          (cooldown_entry_size(store->ops->pairs) + 2 * sizeof(uint32_t));
+          (sizeof(bishfpm_cooldown_entry_t) + 2 * sizeof(uint32_t));
   uint64_t total = sizeof(bishfpm_t) + workspace_bytes(c->max_event_items) +
                    2 * (uint64_t)group_cap * sizeof(bishfpm_group_t) +
                    per_group * c->max_groups;
@@ -268,7 +230,6 @@ static size_t memory_bound(const bishfpm_config_t *c,
 
 /* create engine instance */
 static bishfpm_t *create_internal(const bishfpm_config_t *cfg,
-                                  const bishfpm_pair_options_t *pairs,
                                   const bishfpm_options_t *options,
                                   store_extension_t *extension) {
   bishfpm_options_t o;
@@ -279,8 +240,7 @@ static bishfpm_t *create_internal(const bishfpm_config_t *cfg,
       (o.memory_mode != BISHFPM_MEMORY_CONSERVATIVE &&
        o.memory_mode != BISHFPM_MEMORY_DYNAMIC) ||
       o.sketch_width > (1U << 24) ||
-      (o.store == BISHFPM_STORE_FSS ? !o.sketch_width : o.sketch_width != 0) ||
-      (pairs && o.store != BISHFPM_STORE_SS))
+      (o.store == BISHFPM_STORE_FSS ? !o.sketch_width : o.sketch_width != 0))
     return NULL;
   bishfpm_config_t c;
   if (cfg) {
@@ -294,14 +254,10 @@ static bishfpm_t *create_internal(const bishfpm_config_t *cfg,
   }
 
   store_config_t selected = {0};
-  selected.ops = extension ? store_extension_ops(extension)
-                 : pairs   ? &store_pair_ops
-                           : &store_text_ops;
+  selected.ops = extension ? store_extension_ops(extension) : &store_text_ops;
   selected.extension = extension;
   selected.mining = &c;
   selected.sketch_width = o.sketch_width;
-  if (pairs)
-    selected.pairs = *pairs;
   if (!selected.ops->validate(&selected))
     return NULL;
   size_t bound = o.memory_mode == BISHFPM_MEMORY_DYNAMIC
@@ -321,7 +277,6 @@ static bishfpm_t *create_internal(const bishfpm_config_t *cfg,
   engine->options = o;
   engine->memory.limit = c.max_memory_bytes;
   engine->memory.current = engine->memory.peak = sizeof(*engine);
-  engine->numeric_pairs = selected.ops->pairs;
   engine->store_config = selected;
   engine->store_config.mining = &engine->cfg;
   bishfpm_memory_budget_t *budget = engine_budget(engine);
@@ -359,21 +314,13 @@ static bishfpm_t *create_internal(const bishfpm_config_t *cfg,
       memory_calloc(budget, c.max_event_items, sizeof(const char *));
   engine->workspace.lengths =
       memory_calloc(budget, c.max_event_items, sizeof(size_t));
-  engine->workspace.ids =
-      memory_calloc(budget, c.max_event_items, sizeof(uint32_t));
   if (!engine->workspace.items || !engine->workspace.keys ||
-      !engine->workspace.lengths || !engine->workspace.ids) {
+      !engine->workspace.lengths) {
     bishfpm_free(engine);
     return NULL;
   }
 
   return engine;
-}
-
-static bishfpm_t *create_options(const bishfpm_config_t *c,
-                                 const bishfpm_pair_options_t *p,
-                                 const bishfpm_options_t *o) {
-  return create_internal(c, p, o, NULL);
 }
 
 bishfpm_t *
@@ -389,7 +336,7 @@ bishfpm_create_with_store(const bishfpm_config_t *cfg,
   bishfpm_store_engine_options_t defaults;
   bishfpm_store_engine_options_default(&defaults);
   const bishfpm_store_engine_options_t *o = options ? options : &defaults;
-  if (o->abi_version != BISHFPM_STORE_ABI_V1 || o->struct_size < sizeof(*o))
+  if (o->abi_version != BISHFPM_STORE_ABI_V2 || o->struct_size < sizeof(*o))
     return NULL;
   c.topk_k = o->notification_capacity;
   if (!validate_config(&c))
@@ -402,26 +349,16 @@ bishfpm_create_with_store(const bishfpm_config_t *cfg,
   extension.bytes = size;
   bishfpm_options_t engine_options = {BISHFPM_STORE_SS, 0,
                                       (bishfpm_memory_mode_t)o->memory_mode};
-  return create_internal(&c, NULL, &engine_options, &extension);
-}
-
-bishfpm_t *bishfpm_create_pairs(const bishfpm_config_t *cfg,
-                                const bishfpm_pair_options_t *pairs) {
-  return pairs ? create_options(cfg, pairs, NULL) : NULL;
+  return create_internal(&c, &engine_options, &extension);
 }
 
 bishfpm_t *bishfpm_create(const bishfpm_config_t *cfg) {
-  return create_options(cfg, NULL, NULL);
+  return create_internal(cfg, NULL, NULL);
 }
 
 bishfpm_t *bishfpm_create_with_options(const bishfpm_config_t *c,
                                        const bishfpm_options_t *o) {
-  return create_options(c, NULL, o);
-}
-bishfpm_t *bishfpm_create_pairs_with_options(const bishfpm_config_t *c,
-                                             const bishfpm_pair_options_t *p,
-                                             const bishfpm_options_t *o) {
-  return p ? create_options(c, p, o) : NULL;
+  return create_internal(c, o, NULL);
 }
 
 /* free single group resources */
@@ -429,7 +366,6 @@ static void free_group_resources(bishfpm_group_t *grp) {
   if (!grp || !grp->group_key) {
     return;
   }
-  bool numeric = store_is_pairs(&grp->store);
   memory_free(grp->budget, grp->group_key, strlen(grp->group_key) + 1);
   if (grp->item_rates) {
     bishfpm_rate_table_free(grp->item_rates);
@@ -439,7 +375,7 @@ static void free_group_resources(bishfpm_group_t *grp) {
   if (grp->cooldowns) {
     memory_free(grp->budget, grp->cooldowns,
                 grp->cooldown_cap *
-                    (cooldown_entry_size(numeric) + 2 * sizeof(uint32_t)));
+                    (sizeof(bishfpm_cooldown_entry_t) + 2 * sizeof(uint32_t)));
   }
   memset(grp, 0, sizeof(bishfpm_group_t));
 }
@@ -465,8 +401,6 @@ void bishfpm_free(bishfpm_t *engine) {
               engine->cfg.max_event_items * sizeof(const char *));
   memory_free(budget, engine->workspace.lengths,
               engine->cfg.max_event_items * sizeof(size_t));
-  memory_free(budget, engine->workspace.ids,
-              engine->cfg.max_event_items * sizeof(uint32_t));
   if (engine->store_config.extension) {
     store_extension_t *x = engine->store_config.extension;
     x->descriptor.destroy_config(&x->host, x->config);
@@ -574,9 +508,9 @@ static bishfpm_group_t *get_or_create_group(bishfpm_t *engine,
     return NULL;
   }
   grp->cooldown_cap = next_pow2(engine->cfg.topk_k * 2);
-  grp->cooldowns = memory_calloc(
-      grp->budget, grp->cooldown_cap,
-      cooldown_entry_size(store_is_pairs(&grp->store)) + 2 * sizeof(uint32_t));
+  grp->cooldowns =
+      memory_calloc(grp->budget, grp->cooldown_cap,
+                    sizeof(bishfpm_cooldown_entry_t) + 2 * sizeof(uint32_t));
   if (!grp->cooldowns) {
     free_group_resources(grp);
     return NULL;
@@ -586,39 +520,35 @@ static bishfpm_group_t *get_or_create_group(bishfpm_t *engine,
   return grp;
 }
 
-_Static_assert(sizeof(text_cooldown_t) % _Alignof(uint32_t) == 0 &&
-                   sizeof(pair_cooldown_t) % _Alignof(uint32_t) == 0,
+_Static_assert(sizeof(bishfpm_cooldown_entry_t) % _Alignof(uint32_t) == 0,
                "cooldown entry size must be a multiple of uint32_t alignment");
 
-/* Identities are dense; a separate index keeps <=50% load even at saturation.
- * The index shares the allocation, after the aligned entry array. */
-static uint32_t *cooldown_index(void *table, size_t capacity, size_t stride) {
-  return (uint32_t *)((char *)table + capacity * stride);
+/* identities are dense; a separate index keeps <=50% load even at saturation;
+ * the index shares the allocation, after the aligned entry array */
+static uint32_t *cooldown_index(bishfpm_cooldown_entry_t *table,
+                                size_t capacity) {
+  return (uint32_t *)(table + capacity);
 }
 
-static void cooldown_index_insert(void *table, size_t capacity, size_t stride,
-                                  size_t entry_index) {
-  uint32_t *index = cooldown_index(table, capacity, stride);
+static void cooldown_index_insert(bishfpm_cooldown_entry_t *table,
+                                  size_t capacity, size_t entry_index) {
+  uint32_t *index = cooldown_index(table, capacity);
   size_t mask = 2 * capacity - 1;
-  size_t slot = cooldown_entry(table, entry_index, stride)->hash & mask;
+  size_t slot = table[entry_index].hash & mask;
   while (index[slot])
     slot = (slot + 1) & mask;
   index[slot] = (uint32_t)entry_index + 1;
 }
 
-/* Read-only identity lookup: callers decide whether to refresh the timestamp.
- */
+/* read-only identity lookup: callers decide whether to refresh the timestamp */
 static bishfpm_cooldown_entry_t *
-find_cooldown(bishfpm_group_t *grp, uint64_t hash, const void *identity) {
-  bool numeric = store_is_pairs(&grp->store);
-  size_t stride = cooldown_entry_size(numeric);
+find_cooldown(bishfpm_group_t *grp, uint64_t hash, const char *pattern) {
   size_t mask = 2 * grp->cooldown_cap - 1;
-  uint32_t *index = cooldown_index(grp->cooldowns, grp->cooldown_cap, stride);
+  uint32_t *index = cooldown_index(grp->cooldowns, grp->cooldown_cap);
   size_t slot = hash & mask;
   while (index[slot]) {
-    bishfpm_cooldown_entry_t *entry =
-        cooldown_entry(grp->cooldowns, index[slot] - 1, stride);
-    if (entry->hash == hash && cooldown_matches(entry, identity, numeric))
+    bishfpm_cooldown_entry_t *entry = &grp->cooldowns[index[slot] - 1];
+    if (entry->hash == hash && strcmp(entry->pattern, pattern) == 0)
       return entry;
     slot = (slot + 1) & mask;
   }
@@ -629,50 +559,50 @@ find_cooldown(bishfpm_group_t *grp, uint64_t hash, const void *identity) {
 static size_t cooldown_maintain(bishfpm_group_t *grp, size_t capacity,
                                 uint64_t now_ms, uint64_t cooldown_ms,
                                 bool expire) {
-  size_t stride = cooldown_entry_size(store_is_pairs(&grp->store));
   uint64_t oldest = UINT64_MAX;
   uint64_t ref_time = effective_time(now_ms, grp->max_time_ms);
   size_t count = 0;
   for (size_t i = 0; i < grp->cooldown_count; i++) {
-    const bishfpm_cooldown_entry_t *entry =
-        cooldown_entry(grp->cooldowns, i, stride);
+    const bishfpm_cooldown_entry_t *entry = &grp->cooldowns[i];
     if (expire && ref_time >= entry->last_trigger_ms &&
         ref_time - entry->last_trigger_ms >= cooldown_ms)
       continue;
     if (entry->last_trigger_ms < oldest)
       oldest = entry->last_trigger_ms;
     if (count != i)
-      memcpy(cooldown_entry(grp->cooldowns, count, stride), entry, stride);
+      grp->cooldowns[count] = *entry;
     count++;
   }
   if (capacity == grp->cooldown_cap) {
     if (count != grp->cooldown_count) {
-      memset(cooldown_index(grp->cooldowns, capacity, stride), 0,
+      memset(cooldown_index(grp->cooldowns, capacity), 0,
              2 * capacity * sizeof(uint32_t));
       for (size_t i = 0; i < count; i++)
-        cooldown_index_insert(grp->cooldowns, capacity, stride, i);
+        cooldown_index_insert(grp->cooldowns, capacity, i);
       grp->cooldown_count = count;
     }
     grp->cooldown_oldest_ms = oldest;
     return count;
   }
-  size_t bytes_per_entry = stride + 2 * sizeof(uint32_t);
-  void *table = memory_calloc(grp->budget, capacity, bytes_per_entry);
+  size_t bytes_per_entry =
+      sizeof(bishfpm_cooldown_entry_t) + 2 * sizeof(uint32_t);
+  bishfpm_cooldown_entry_t *table =
+      memory_calloc(grp->budget, capacity, bytes_per_entry);
   if (!table) {
     if (count != grp->cooldown_count) {
-      memset(cooldown_index(grp->cooldowns, grp->cooldown_cap, stride), 0,
+      memset(cooldown_index(grp->cooldowns, grp->cooldown_cap), 0,
              2 * grp->cooldown_cap * sizeof(uint32_t));
       for (size_t i = 0; i < count; i++)
-        cooldown_index_insert(grp->cooldowns, grp->cooldown_cap, stride, i);
+        cooldown_index_insert(grp->cooldowns, grp->cooldown_cap, i);
       grp->cooldown_count = count;
     }
     grp->cooldown_oldest_ms = oldest;
     return count;
   }
   if (count) {
-    memcpy(table, grp->cooldowns, count * stride);
+    memcpy(table, grp->cooldowns, count * sizeof(bishfpm_cooldown_entry_t));
     for (size_t i = 0; i < count; i++)
-      cooldown_index_insert(table, capacity, stride, i);
+      cooldown_index_insert(table, capacity, i);
   }
   memory_free(grp->budget, grp->cooldowns, grp->cooldown_cap * bytes_per_entry);
   grp->cooldowns = table;
@@ -682,10 +612,9 @@ static size_t cooldown_maintain(bishfpm_group_t *grp, size_t capacity,
   return count;
 }
 
-/* Check cooldown and record notification identity independently of residency.
- */
+/* check cooldown and record notification identity independently of residency */
 static bool check_and_update_cooldown(bishfpm_group_t *grp, uint64_t hash,
-                                      const void *identity, uint32_t item_count,
+                                      const char *pattern, uint32_t item_count,
                                       uint64_t now_ms, uint64_t cooldown_ms,
                                       bool *saturated) {
   if (!grp->cooldowns || !grp->cooldown_cap || !cooldown_ms)
@@ -693,9 +622,7 @@ static bool check_and_update_cooldown(bishfpm_group_t *grp, uint64_t hash,
   if (now_ms > grp->max_time_ms)
     grp->max_time_ms = now_ms;
   uint64_t ref_time = grp->max_time_ms;
-  bool numeric = store_is_pairs(&grp->store);
-  size_t stride = cooldown_entry_size(numeric);
-  bishfpm_cooldown_entry_t *existing = find_cooldown(grp, hash, identity);
+  bishfpm_cooldown_entry_t *existing = find_cooldown(grp, hash, pattern);
   if (existing) {
     if (now_ms < existing->last_trigger_ms ||
         now_ms - existing->last_trigger_ms < cooldown_ms)
@@ -722,15 +649,14 @@ static bool check_and_update_cooldown(bishfpm_group_t *grp, uint64_t hash,
     return true;
   }
   size_t entry_index = grp->cooldown_count++;
-  bishfpm_cooldown_entry_t *entry =
-      cooldown_entry(grp->cooldowns, entry_index, stride);
+  bishfpm_cooldown_entry_t *entry = &grp->cooldowns[entry_index];
   entry->hash = hash;
-  cooldown_set_identity(entry, identity, numeric);
+  snprintf(entry->pattern, BISHFPM_MAX_PATTERN_LEN, "%s", pattern);
   entry->last_trigger_ms = ref_time;
   entry->item_count = item_count;
   if (grp->cooldown_count == 1 || ref_time < grp->cooldown_oldest_ms)
     grp->cooldown_oldest_ms = ref_time;
-  cooldown_index_insert(grp->cooldowns, grp->cooldown_cap, stride, entry_index);
+  cooldown_index_insert(grp->cooldowns, grp->cooldown_cap, entry_index);
   return false;
 }
 
@@ -779,8 +705,8 @@ static bool is_candidate_subsumed(bishfpm_group_t *grp,
                                   uint64_t now_ms, uint64_t cooldown_ms,
                                   double subsumption_ratio, size_t min_order,
                                   uint64_t hash_seed) {
-  if (store_is_pairs(&grp->store) || subsumption_ratio <= 0.0 || !cooldown_ms ||
-      !grp->cooldowns || !grp->cooldown_count || subset_len <= min_order) {
+  if (subsumption_ratio <= 0.0 || !cooldown_ms || !grp->cooldowns ||
+      !grp->cooldown_count || subset_len <= min_order) {
     return false;
   }
   if ((subset_len == 3 || subset_len == 4) && min_order == 2 &&
@@ -815,12 +741,12 @@ static bool is_candidate_subsumed(bishfpm_group_t *grp,
     return false;
   }
   for (size_t i = 0; i < grp->cooldown_count; i++) {
-    const text_cooldown_t *slot = (const text_cooldown_t *)grp->cooldowns + i;
-    if (now_ms >= slot->entry.last_trigger_ms &&
-        now_ms - slot->entry.last_trigger_ms >= cooldown_ms) {
+    const bishfpm_cooldown_entry_t *slot = &grp->cooldowns[i];
+    if (now_ms >= slot->last_trigger_ms &&
+        now_ms - slot->last_trigger_ms >= cooldown_ms) {
       continue; /* expired */
     }
-    if (slot->entry.item_count < subset_len) {
+    if (slot->item_count < subset_len) {
       if (is_pattern_subset(slot->pattern, subset_items, subset_len)) {
         double parent_rate = store_query_lower(grp, slot->pattern, now_ms);
         if (parent_rate > 0.0 &&
@@ -905,10 +831,9 @@ static bool candidate_promoted(bishfpm_eval_ctx_t *ctx, size_t order,
 }
 
 static void notify_candidate(bishfpm_eval_ctx_t *ctx,
-                             const char *const *subset_items,
-                             const size_t *item_lengths, size_t subset_len,
+                             const char *const *subset_items, size_t subset_len,
                              topk_result_t update, const char *pattern,
-                             size_t pattern_len, uint64_t key, uint64_t hash,
+                             size_t pattern_len, uint64_t hash,
                              const double *marginals) {
   double p_rate = update.lower;
   double frac = ctx->group_rate > 0.0 ? (p_rate / ctx->group_rate) : 0.0;
@@ -933,12 +858,9 @@ static void notify_candidate(bishfpm_eval_ctx_t *ctx,
     return; /* subsumed by active parent pattern */
   }
 
-  /* numeric callers pass the packed key and defer string serialization */
-  bool numeric = pattern == NULL;
   bool saturated = false;
-  const void *identity = numeric ? (const void *)&key : (const void *)pattern;
   if (check_and_update_cooldown(
-          ctx->grp, hash, identity, (uint32_t)subset_len, ctx->timestamp_ms,
+          ctx->grp, hash, pattern, (uint32_t)subset_len, ctx->timestamp_ms,
           ctx->engine->cfg.trigger_cooldown_ms, &saturated)) {
     ctx->engine->stats.triggers_suppressed++;
     if (saturated)
@@ -954,24 +876,8 @@ static void notify_candidate(bishfpm_eval_ctx_t *ctx,
       lift =
           compute_subset_lift(subset_len, p_rate, ctx->group_rate, marginals);
     bishfpm_trigger_t trig;
-    if (numeric) {
-      size_t n0 = item_lengths[0], n1 = item_lengths[1];
-      memcpy(trig.pattern, subset_items[0], n0);
-      trig.pattern[n0] = BISHFPM_ITEM_DELIM;
-      memcpy(trig.pattern + n0 + 1, subset_items[1], n1 + 1);
-      if (n0 + 2 + n1 < sizeof(trig.formatted)) {
-        memcpy(trig.formatted, subset_items[0], n0);
-        trig.formatted[n0] = ',';
-        trig.formatted[n0 + 1] = ' ';
-        memcpy(trig.formatted + n0 + 2, subset_items[1], n1 + 1);
-      } else {
-        bishfpm_itemset_format(trig.pattern, trig.formatted,
-                               sizeof(trig.formatted));
-      }
-    } else {
-      memcpy(trig.pattern, pattern, pattern_len + 1);
-      bishfpm_itemset_format(pattern, trig.formatted, sizeof(trig.formatted));
-    }
+    memcpy(trig.pattern, pattern, pattern_len + 1);
+    bishfpm_itemset_format(pattern, trig.formatted, sizeof(trig.formatted));
     trig.pattern_rate = p_rate;
     trig.pattern_upper_bound = update.upper;
     trig.pattern_error = update.error;
@@ -1021,8 +927,8 @@ static void evaluate_combinations(bishfpm_eval_ctx_t *ctx, size_t count,
       p->replacements += update.replaced;
     }
     if (candidate_promoted(ctx, depth, update))
-      notify_candidate(ctx, items, NULL, depth, update, pattern, length, 0,
-                       update.hash, marginals);
+      notify_candidate(ctx, items, depth, update, pattern, length, update.hash,
+                       marginals);
     return;
   }
   size_t needed = target - depth;
@@ -1168,26 +1074,22 @@ int bishfpm_add_event_weighted(bishfpm_t *engine, const char *group_key,
   }
   store_reservation_t store_reservation = {0};
   size_t missing_marginals = 0;
-  uint32_t next_id = (uint32_t)grp->item_rates->count;
   for (size_t i = 0; i < event->count; i++) {
     bishfpm_rate_entry_t *entry = rate_table_find(
         grp->item_rates, event->items[i].key, event->items[i].hash);
     event->items[i].entry = entry;
     if (!entry)
       missing_marginals++;
-    if (engine->numeric_pairs)
-      event->ids[i] = entry ? entry->id : next_id++;
   }
   uint64_t now = effective_time(timestamp_ms, grp->max_time_ms);
   double effective_weight = 0;
-  int store_ready;
+  int store_ready = 1;
   if (engine->store_config.extension) {
     effective_weight = decay_since((double)weight, timestamp_ms, now,
                                    engine->cfg.ewma_half_life_ms);
     store_extension_t *x = engine->store_config.extension;
     bishfpm_store_event_t view = {event->keys,
                                   event->lengths,
-                                  engine->numeric_pairs ? event->ids : NULL,
                                   event->count,
                                   now,
                                   effective_weight,
@@ -1195,13 +1097,8 @@ int bishfpm_add_event_weighted(bishfpm_t *engine, const char *group_key,
                                   engine->cfg.max_itemset_order};
     store_ready = x->descriptor.prepare_event(grp->store.state.extension, &view,
                                               &store_reservation.token);
-  } else
-    store_ready = !engine->numeric_pairs ||
-                  store_prepare_pair(&grp->store, event->ids, event->count, now,
-                                     &store_reservation);
+  }
   if (store_ready != 1) {
-    if (engine->numeric_pairs && !engine->store_config.extension)
-      engine->pair_capacity_rejections++;
     reason = store_ready == 0 ? REJECT_CANDIDATES : REJECT_ALLOCATION;
     budget_rejection = store_ready == 0;
     if (engine->group_count != old_group_count) {
@@ -1238,9 +1135,8 @@ int bishfpm_add_event_weighted(bishfpm_t *engine, const char *group_key,
   if (!engine->store_config.extension)
     effective_weight = decay_since((double)weight, timestamp_ms, now,
                                    engine->cfg.ewma_half_life_ms);
-  if (store_reservation.prune || engine->store_config.extension)
-    engine->pairs_forgotten +=
-        store_commit(&grp->store, now, &store_reservation);
+  if (engine->store_config.extension)
+    store_commit(&grp->store, &store_reservation);
   grp->max_time_ms = now;
   engine->stats.events_accepted++;
   double group_rate = bishfpm_rate_update_weighted(
@@ -1256,8 +1152,6 @@ int bishfpm_add_event_weighted(bishfpm_t *engine, const char *group_key,
     if (ir >= engine->cfg.item_rate_threshold &&
         (engine->cfg.item_share_threshold <= 0 ||
          share >= engine->cfg.item_share_threshold)) {
-      if (engine->numeric_pairs)
-        event->ids[elevated] = event->ids[i];
       event->items[elevated++] = *item;
     }
   }
@@ -1278,47 +1172,19 @@ int bishfpm_add_event_weighted(bishfpm_t *engine, const char *group_key,
         cb,
         udata,
         0,
-        engine->numeric_pairs || engine->store_config.sketch_width ||
-            engine->store_config.extension,
+        engine->store_config.sketch_width || engine->store_config.extension,
         engine->store_config.extension
             ? ((store_extension_t *)engine->store_config.extension)
                   ->descriptor.update_text
             : NULL};
-    /* Filtering preserves canonical order. Each update and its notification
-     * finish before the next candidate; callbacks can query this exact state.
-     */
-    if (engine->numeric_pairs) {
-      store_extension_t *x = engine->store_config.extension;
-      for (size_t i = 0; i < elevated; i++)
-        for (size_t j = i + 1; j < elevated; j++) {
-          uint64_t key = compact_key(event->ids[i], event->ids[j]);
-          uint64_t hash = compact_hash(key);
-          topk_result_t update =
-              x ? store_extension_update_count(
-                      x,
-                      x->descriptor.update_pair(grp->store.state.extension, key,
-                                                hash, effective_weight, now),
-                      hash)
-                : compact_add(grp->store.state.pairs, key, hash,
-                              effective_weight, now);
-          if (candidate_promoted(&ctx, 2, update)) {
-            const char *pair_items[] = {event->items[i].key,
-                                        event->items[j].key};
-            size_t lengths[] = {event->items[i].length, event->items[j].length};
-            double marginals[] = {event->items[i].marginal,
-                                  event->items[j].marginal};
-            notify_candidate(&ctx, pair_items, lengths, 2, update, NULL, 0, key,
-                             hash, marginals);
-          }
-        }
-    } else {
-      const char *sub_items[BISHFPM_MAX_ITEMSET_ORDER];
-      double marginals[BISHFPM_MAX_ITEMSET_ORDER];
-      char pattern[BISHFPM_MAX_PATTERN_LEN];
-      for (size_t k = engine->cfg.min_itemset_order; k <= max_k; k++)
-        evaluate_combinations(&ctx, elevated, k, 0, 0, sub_items, marginals,
-                              pattern, 0);
-    }
+    /* filtering preserves canonical order. each update and its notification
+     * finish before the next candidate; callbacks can query this exact state */
+    const char *sub_items[BISHFPM_MAX_ITEMSET_ORDER];
+    double marginals[BISHFPM_MAX_ITEMSET_ORDER];
+    char pattern[BISHFPM_MAX_PATTERN_LEN];
+    for (size_t k = engine->cfg.min_itemset_order; k <= max_k; k++)
+      evaluate_combinations(&ctx, elevated, k, 0, 0, sub_items, marginals,
+                            pattern, 0);
     result = ctx.triggered_count;
   }
   if (engine->store_config.extension)
@@ -1364,38 +1230,6 @@ double bishfpm_item_rate(bishfpm_t *engine, const char *key, const char *item,
                      : 0;
 }
 
-static bool lookup_pair(const bishfpm_t *engine, const bishfpm_group_t *group,
-                        const char *pattern, uint64_t *key, uint64_t *hash) {
-  size_t len = strnlen(pattern, BISHFPM_MAX_PATTERN_LEN);
-  if (!len || len >= BISHFPM_MAX_PATTERN_LEN)
-    return false;
-  const char *split = strchr(pattern, BISHFPM_ITEM_DELIM);
-  if (!split || split == pattern || !split[1] ||
-      strchr(split + 1, BISHFPM_ITEM_DELIM) ||
-      (size_t)(split - pattern) >= BISHFPM_MAX_ITEM_LEN ||
-      strlen(split + 1) >= BISHFPM_MAX_ITEM_LEN)
-    return false;
-  char a[BISHFPM_MAX_ITEM_LEN];
-  memcpy(a, pattern, (size_t)(split - pattern));
-  a[split - pattern] = 0;
-  if (strcmp(a, split + 1) >= 0)
-    return false;
-  if (!group)
-    return true;
-  bishfpm_rate_entry_t *x = rate_table_find(
-      group->item_rates, a, bishfpm_hash_str(a, engine->cfg.hash_seed));
-  bishfpm_rate_entry_t *y =
-      rate_table_find(group->item_rates, split + 1,
-                      bishfpm_hash_str(split + 1, engine->cfg.hash_seed));
-  if (!x || !y) {
-    *key = UINT64_MAX;
-    *hash = 0;
-    return true;
-  }
-  *key = compact_key(x->id, y->id);
-  *hash = compact_hash(*key);
-  return true;
-}
 static bool query_pattern(const bishfpm_t *engine, const char *name,
                           const char *pattern, uint64_t now,
                           store_result_t *out) {
@@ -1404,19 +1238,11 @@ static bool query_pattern(const bishfpm_t *engine, const char *name,
     return false;
   const bishfpm_group_t *g = find_group(engine, name, NULL);
   if (!g) {
-    uint64_t key, hash;
     *out = (store_result_t){{0}, true};
-    return !engine->numeric_pairs ||
-           lookup_pair(engine, NULL, pattern, &key, &hash);
+    return true;
   }
   now = effective_time(now, g->max_time_ms);
-  if (engine->numeric_pairs) {
-    uint64_t key, hash;
-    if (!lookup_pair(engine, g, pattern, &key, &hash))
-      return false;
-    *out = g->store.config->ops->query_pair(&g->store, key, hash, now);
-  } else
-    *out = g->store.config->ops->query_text(&g->store, pattern, now);
+  *out = g->store.config->ops->query_text(&g->store, pattern, now);
   return true;
 }
 
@@ -1433,92 +1259,23 @@ int bishfpm_pattern_bounds(bishfpm_t *engine, const char *name,
   return 1;
 }
 
-void bishfpm_get_pair_stats(const bishfpm_t *engine,
-                            bishfpm_pair_stats_t *out) {
-  if (!engine || !out)
-    return;
-  if (!engine->numeric_pairs || engine->store_config.extension) {
-    *out = (bishfpm_pair_stats_t){0};
-    return;
-  }
-  *out = (bishfpm_pair_stats_t){engine->pair_capacity_rejections,
-                                engine->pairs_forgotten, 0, 0};
-  for (size_t i = 0; i < engine->group_cap; i++)
-    if (engine->groups[i].group_key) {
-      store_t const *s = &engine->groups[i].store;
-      store_snapshot_t snap = s->config->ops->snapshot(s);
-      out->resident_pairs += snap.residents;
-      out->store_bytes += snap.bytes;
-    }
-}
-
 double bishfpm_pattern_rate(bishfpm_t *engine, const char *key,
                             const char *pattern, uint64_t now_ms) {
   store_result_t r;
   return query_pattern(engine, key, pattern, now_ms, &r) ? r.count.upper : 0;
 }
 
-/* Retain numeric identities, but preserve legacy marginal forgetting/gating.
- * A dormant dictionary key has a reset rate and is not counted twice as pruned.
- */
-static size_t prune_numeric_marginals(bishfpm_rate_table_t *table, uint64_t now,
-                                      double half, double cutoff) {
-  size_t removed = 0;
-  for (size_t i = 0; i < table->capacity; i++)
-    if (table->entries[i].key) {
-      bishfpm_rate_t *rate = &table->entries[i].rate;
-      double value = bishfpm_rate_query(rate, now, half);
-      if (value < cutoff) {
-        removed += rate->initialized;
-        bishfpm_rate_init(rate);
-      } else {
-        rate->rate = value;
-        rate->last_time_ms = now;
-        rate->initialized = true;
-      }
-    }
-  return removed;
-}
-
-size_t bishfpm_prune_pairs(bishfpm_t *engine, const char *group_key,
-                           uint64_t now_ms, size_t max_pairs) {
-  if (!engine || !group_key || !max_pairs || engine->busy ||
-      !engine->numeric_pairs || !engine->store_config.ops->prune_bounded)
-    return 0;
-  bishfpm_group_t *group = find_group(engine, group_key, NULL);
-  if (!group)
-    return 0;
-  engine->busy = true;
-  uint64_t now = effective_time(now_ms, group->max_time_ms);
-  group->group_rate.rate = bishfpm_rate_query(&group->group_rate, now,
-                                              engine->cfg.ewma_half_life_ms);
-  group->group_rate.last_time_ms = now;
-  group->max_time_ms = now;
-  size_t forgotten =
-      group->store.config->ops->prune_bounded(&group->store, now, max_pairs);
-  engine->pairs_forgotten += forgotten;
-  engine->busy = false;
-  return forgotten;
-}
-
-/* Keep all surviving-group maintenance identical in both prune paths. */
+/* keep all surviving-group maintenance identical in both prune paths */
 static void prune_group(bishfpm_t *engine, bishfpm_group_t *group,
                         uint64_t now_ms, double min_rate, double gr) {
   uint64_t effective = effective_time(now_ms, group->max_time_ms);
   group->max_time_ms = effective;
   group->group_rate.rate = gr;
   group->group_rate.last_time_ms = effective;
-  size_t ip =
-      engine->numeric_pairs
-          ? prune_numeric_marginals(group->item_rates, effective,
-                                    engine->cfg.ewma_half_life_ms, min_rate)
-          : bishfpm_rate_table_prune(group->item_rates, effective,
-                                     engine->cfg.ewma_half_life_ms, min_rate);
+  size_t ip = bishfpm_rate_table_prune(group->item_rates, effective,
+                                       engine->cfg.ewma_half_life_ms, min_rate);
   engine->stats.items_pruned += ip;
-  size_t forgotten =
-      group->store.config->ops->prune(&group->store, effective, min_rate);
-  if (engine->numeric_pairs)
-    engine->pairs_forgotten += forgotten;
+  group->store.config->ops->prune(&group->store, effective, min_rate);
   if (group->cooldown_count && effective >= group->cooldown_oldest_ms &&
       effective - group->cooldown_oldest_ms >= engine->cfg.trigger_cooldown_ms)
     cooldown_maintain(group, group->cooldown_cap, effective,
@@ -1664,8 +1421,7 @@ size_t bishfpm_prune(bishfpm_t *engine, uint64_t now_ms, double min_rate) {
 
 int bishfpm_get_pattern_pressure(const bishfpm_t *engine, const char *name,
                                  bishfpm_pattern_pressure_t *out) {
-  if (!engine || !out || engine->numeric_pairs ||
-      engine->store_config.extension)
+  if (!engine || !out || engine->store_config.extension)
     return 0;
   bishfpm_pattern_pressure_t result = engine->pressure;
   result.resident_patterns = result.resident_capacity = 0;
@@ -1701,8 +1457,7 @@ int bishfpm_get_vocabulary_stats(const bishfpm_t *engine, const char *name,
     return 0;
   *out = (bishfpm_vocabulary_stats_t){
       g->item_rates->count, engine->cfg.max_items_per_group,
-      engine->cfg.max_items_per_group - g->item_rates->count,
-      engine->numeric_pairs};
+      engine->cfg.max_items_per_group - g->item_rates->count};
   return 1;
 }
 
@@ -1747,7 +1502,7 @@ void bishfpm_get_stats(const bishfpm_t *engine, bishfpm_stats_t *out) {
         strlen(g->group_key) + 1 + sizeof(*g->item_rates) +
         g->item_rates->capacity * sizeof(*g->item_rates->entries) +
         g->cooldown_cap *
-            (cooldown_entry_size(engine->numeric_pairs) + 2 * sizeof(uint32_t));
+            (sizeof(bishfpm_cooldown_entry_t) + 2 * sizeof(uint32_t));
     out->memory_current_bytes +=
         g->store.config->ops->snapshot(&g->store).bytes;
     out->memory_current_bytes += g->item_rates->key_bytes;
@@ -1773,12 +1528,12 @@ const char *bishfpm_version(void) { return BISHFPM_VERSION_STRING; }
 
 int bishfpm_get_store_description(const bishfpm_t *e,
                                   bishfpm_store_description_t *out) {
-  if (!e || !out || out->abi_version != BISHFPM_STORE_ABI_V1 ||
+  if (!e || !out || out->abi_version != BISHFPM_STORE_ABI_V2 ||
       out->struct_size < sizeof(*out) || !e->store_config.extension)
     return 0;
   const store_extension_t *x = e->store_config.extension;
   uint32_t size = out->struct_size;
-  *out = (bishfpm_store_description_t){BISHFPM_STORE_ABI_V1,         size,
+  *out = (bishfpm_store_description_t){BISHFPM_STORE_ABI_V2,         size,
                                        x->descriptor.representation, 0,
                                        x->descriptor.capabilities,   x->plan};
   return 1;

@@ -11,7 +11,7 @@ typedef struct {
   uint32_t representation;
   const char *name; /* pointer-rich input: copied by clone_config */
 } exact_store_options_t;
-extern const bishfpm_store_descriptor_t exact_text_store, exact_pair_store;
+extern const bishfpm_store_descriptor_t exact_text_store;
 #ifdef __cplusplus
 }
 #endif
